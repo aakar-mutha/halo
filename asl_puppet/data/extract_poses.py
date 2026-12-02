@@ -540,6 +540,13 @@ def main() -> None:
             )
         ]
     else:
+        # Pre-download & extract rtmlib ONNX checkpoints once in the parent process so
+        # spawned workers never race on /root/.cache/rtmlib and corrupt the .onnx protobuf.
+        from rtmlib import Wholebody
+
+        _ = Wholebody(to_openpose=False, mode=args.rtmlib_mode, backend="onnxruntime", device="cpu")
+        del _
+
         ctx = mp.get_context("spawn")
         with ctx.Pool(processes=n_workers) as pool:
             async_results = [
