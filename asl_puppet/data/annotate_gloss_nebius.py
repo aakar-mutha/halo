@@ -29,14 +29,16 @@ GLOSS_SYSTEM_PROMPT = (
     "concise, canonical ASL Gloss and non-manual marker (NMM) tags.\n"
     "Rules:\n"
     "1. Output strictly valid JSON with two keys: {\"gloss\": \"...\", \"nmm\": \"...\"}.\n"
-    "2. Use ASL grammar: uppercase glosses, drop English articles (a/an/the) and copulas (is/are/am), "
-    "use topic-comment order, put time markers first, place WH-words (WHO/WHAT/WHERE/WHEN/WHY/HOW) at the end.\n"
-    "3. Use fingerspelling notation fs-WORD only for proper nouns or specialized words with no standard sign.\n"
-    "4. Set \"nmm\" to a comma-separated subset of: neutral, yn-q:brow-raise, wh-q:brow-furrow, neg:headshake, topic:brow-raise.\n"
+    "2. Use ASL grammar: uppercase sign glosses only (letters, spaces, hyphens; NO punctuation like semicolons/colons/commas and NO meta-labels like TOPIC: or TIME:), "
+    "drop English articles (a/an/the) and copulas (is/are/am), use topic-comment order, put time signs first, place WH-words (WHO/WHAT/WHERE/WHEN/WHY/HOW) at the end.\n"
+    "3. Use fingerspelling notation FS-WORD only for proper nouns or specialized words with no standard sign.\n"
+    "4. Set \"nmm\" to a comma-separated subset of: neutral, yn-q:brow-raise (ONLY for yes/no questions), "
+    "wh-q:brow-furrow (ONLY for wh-questions), neg:headshake (negations), topic:brow-raise (topicalized clauses or if/when conditionals).\n"
     "5. Output ONLY the JSON object, no commentary."
 )
 
 _JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
+_GLOSS_CLEAN_RE = re.compile(r"[^A-Z0-9\s\-']")
 
 
 def reconcile_nmm_with_video(llm_nmm: str, *, headshake_score: float, brow_raise_delta: float, text_hint: str) -> str:
@@ -48,8 +50,11 @@ def reconcile_nmm_with_video(llm_nmm: str, *, headshake_score: float, brow_raise
         tags.add("neg:headshake")
     if "wh-q" in text_hint:
         tags.add("wh-q:brow-furrow")
-    elif "yn-q" in text_hint or brow_raise_delta >= 0.22:
+    elif "yn-q" in text_hint:
         tags.add("yn-q:brow-raise")
+    elif brow_raise_delta >= 0.22 and "yn-q:brow-raise" not in tags:
+        # In ASL, raised eyebrows on non-questions mark topics or conditionals, not yes/no questions
+        tags.add("topic:brow-raise")
 
     return ", ".join(sorted(tags)) if tags else "neutral"
 
@@ -59,7 +64,9 @@ def parse_gloss_response(raw_text: str) -> tuple[str, str]:
     if not m:
         raise ValueError(f"No JSON object found in model output: {raw_text[:120]!r}")
     obj = json.loads(m.group(0))
-    gloss = re.sub(r"\s+", " ", str(obj.get("gloss", "")).strip()).upper()
+    raw_gloss = str(obj.get("gloss", "")).strip().upper()
+    raw_gloss = re.sub(r"\b(TOPIC|TIME|NMM|GLOSS)\s*:", " ", raw_gloss)
+    gloss = re.sub(r"\s+", " ", _GLOSS_CLEAN_RE.sub(" ", raw_gloss)).strip()
     nmm = re.sub(r"\s+", " ", str(obj.get("nmm", "neutral")).strip()).lower()
     if not gloss:
         raise ValueError("Empty gloss returned")
