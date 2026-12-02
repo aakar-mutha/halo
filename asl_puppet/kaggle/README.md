@@ -2,25 +2,11 @@
 
 Run this inside a **Kaggle Notebook** with **Accelerator: GPU T4 × 2** and **Internet: On** to complete Gate 0 (Ceiling Test A) in ~5–10 minutes without overflowing Kaggle's ~73 GB `/kaggle/tmp` disk limit.
 
-## 1. Install lightweight GPU dependencies (~30s, zero C++ compilation)
+## 1. Fastest path (no private GitHub clone needed): Import the self-contained notebook
 
-```bash
-pip install -q rtmlib onnxruntime-gpu opencv-python-headless pyarrow huggingface_hub gdown
-```
+Upload **`asl_puppet/kaggle/gate0_extract_kaggle.ipynb`** directly into Kaggle (**File → Import Notebook**), set **Accelerator: GPU T4 × 2** and **Internet: On**, and run top-to-bottom. It bundles `pose_schema.py` and `extract_poses.py` directly inside the notebook cells.
 
-## 2. Clone your private repo (use a Kaggle Secret for `GITHUB_PAT` and `HF_TOKEN`)
-
-```python
-import os
-from kaggle_secrets import UserSecretsClient
-
-secrets = UserSecretsClient()
-os.environ["HF_TOKEN"] = secrets.get_secret("HF_TOKEN")
-gh_token = secrets.get_secret("GITHUB_PAT")  # fine-grained PAT with read-only access to halo-private
-
-!git clone --depth 1 -b work https://{gh_token}@github.com/aakar-mutha/halo-private.git /kaggle/working/halo-private
-%cd /kaggle/working/halo-private
-```
+*(Alternatively, if you prefer uploading the two `.py` files as a private Kaggle Dataset, attach them under `/kaggle/input/...` and run the commands below.)*
 
 ## 3. Download How2Sign `val` clips (~2 GB) + realigned CSV into `/kaggle/tmp`
 
