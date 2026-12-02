@@ -21,10 +21,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from asl_puppet.tokenizer.train_fsq import load_parquet_clips
-
 NEBIUS_BASE_URL = "https://api.tokenfactory.nebius.com/v1"
-DEFAULT_MODEL = "meta-llama/Llama-3.3-70B-Instruct"
+DEFAULT_MODEL = "Qwen/Qwen3-30B-A3B-Instruct-2507"
 
 GLOSS_SYSTEM_PROMPT = (
     "You are an expert American Sign Language (ASL) linguist. Convert English sentences into "
@@ -91,6 +89,7 @@ def call_nebius_chat(
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
+        "User-Agent": "asl-puppet/1.0",
     }
 
     last_err: Exception | None = None
@@ -118,11 +117,24 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+def _load_nebius_key() -> str:
+    key = os.environ.get("NEBIUS_API_KEY", "").strip()
+    if key:
+        return key
+    for candidate in (Path(".env"), Path("halo-private/.env"), Path(__file__).resolve().parents[2] / ".env"):
+        if candidate.exists():
+            for line in candidate.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s.startswith("NEBIUS_API_KEY="):
+                    return s.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
 def main() -> None:
     args = parse_args()
-    api_key = os.environ.get("NEBIUS_API_KEY", "").strip()
+    api_key = _load_nebius_key()
     if not api_key:
-        raise SystemExit("Set NEBIUS_API_KEY in your environment before running this script.")
+        raise SystemExit("Set NEBIUS_API_KEY in your environment or .env before running this script.")
 
     import pyarrow.parquet as pq
     import glob
