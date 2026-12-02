@@ -62,6 +62,14 @@ is_halo_clone() {  # is_halo_clone <folder>: one of its remotes points at Halo o
   done < <(git -C "$1" config --get-regexp '^remote\..*\.url$' 2>/dev/null || true)
   return 1
 }
+lacks_workflow_scope() {  # lacks_workflow_scope: gh's token lists its scopes, without "workflow"; a fine-grained token lists none
+  local scopes
+  # CLICOLOR_FORCE and GH_FORCE_TTY make gh color the header names even into a pipe
+  scopes=$(CLICOLOR_FORCE='' GH_FORCE_TTY='' gh api -i user 2>/dev/null | tr -d '\r' \
+    | sed -n '1,/^$/s/^[Xx]-[Oo][Aa][Uu][Tt][Hh]-[Ss][Cc][Oo][Pp][Ee][Ss]:\(.*\)$/,\1,/p') || return 1
+  [ -n "$scopes" ] || return 1
+  case "$(printf '%s' "$scopes" | tr -d ' ')" in *,workflow,*) return 1 ;; esac
+}
 
 # The GitHub CLI: with Homebrew if it is there, otherwise the official release for this machine, checked
 # against its published checksum and put in ~/.local/bin. No sudo.
@@ -124,6 +132,18 @@ login=$(gh api user --jq .login)
 user_id=$(gh api user --jq .id)
 ok "signed in as $login"
 
+# The pushes in step 3 carry Halo's GitHub Actions workflows, which GitHub accepts only from a token with the
+# workflow scope. gh asks for that scope only when it signs in as git's credential helper over HTTPS.
+if lacks_workflow_scope; then
+  printf '      Your GitHub CLI sign-in lacks the "workflow" scope. Halo holds GitHub Actions workflow files,\n'
+  printf '      and GitHub refuses to push them without that scope.\n'
+  confirm "Add the scope now (gh auth refresh -h github.com -s workflow)?" \
+    || stop "nothing was changed. Run: gh auth refresh -h github.com -s workflow, then run the script again."
+  gh auth refresh -h github.com -s workflow \
+    || stop "nothing was changed. The GitHub CLI could not add the scope. Run: gh auth refresh -h github.com -s workflow, then run the script again."
+  ok "added the workflow scope to the GitHub CLI sign-in"
+fi
+
 # Up to the plan the script only reads, so every stop before it leaves everything as it was
 tip=$(gh api "repos/$UPSTREAM/branches/$BRANCH" --jq .commit.sha 2>/dev/null) \
   || stop "nothing was changed. $UPSTREAM has no branch $BRANCH. Run the script again once it has."
@@ -153,6 +173,16 @@ if [ -d "$dir/.git" ]; then
     "$login/$name"|"$UPSTREAM") copy=reuse ;;
     *) stop "nothing was changed. $shown is another git repository (origin: ${origin_url:-none}). Choose another folder with --dir." ;;
   esac
+  # A partial or shallow clone lacks objects of Halo's history, and git cannot push that history from it
+  q=$(printf %q "$dir"); full=""
+  if [ "$(git -C "$dir" config --get remote.origin.promisor)" = true ]; then
+    kind=partial; full="git -C $q fetch --refetch https://github.com/$UPSTREAM.git main $BRANCH && git -C $q config --unset remote.origin.promisor && git -C $q config --unset remote.origin.partialclonefilter"
+  elif [ "$(git -C "$dir" rev-parse --is-shallow-repository)" = true ]; then
+    kind=shallow; full="git -C $q fetch --unshallow https://github.com/$UPSTREAM.git main $BRANCH"
+  fi
+  if [ -n "$full" ] && ! gh api "repos/$login/$name/branches/main" --silent 2>/dev/null; then
+    stop "nothing was changed. $shown is a $kind clone, so git cannot copy Halo's history from it to $login/$name. Make it a full clone, then run the script again: $full"
+  fi
 else
   [ ! -e "$dir" ] || stop "nothing was changed. $shown exists and is not a git repository. Choose another folder with --dir."
   copy=new
@@ -282,7 +312,12 @@ else
   git checkout --quiet -b work "$base"
 fi
 if [ -z "$(git_gh ls-remote --heads origin main)" ]; then
-  git_gh push --quiet origin "main:refs/heads/main"
+  main=main
+  if ! git rev-parse --verify --quiet refs/heads/main >/dev/null; then  # a clone of another branch has no local main
+    git_gh fetch --quiet "https://github.com/$UPSTREAM.git" main
+    main=$(git rev-parse FETCH_HEAD)
+  fi
+  git_gh push --quiet origin "$main:refs/heads/main"
   ok "pushed Halo's history to $login/$name"
 else
   skip "branch main of $login/$name"
