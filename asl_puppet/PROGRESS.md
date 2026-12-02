@@ -29,8 +29,8 @@
 - Built 4-part local-coordinate FSQ tokenizer (`asl_puppet/tokenizer/fsq_tokenizer.py`, `train_fsq.py`): `body` (512 codes), wrist-relative `lhand` (512), wrist-relative `rhand` (512), nose-relative `face` (288), serialized as plain ASCII `<motion> B### L### R### F### | ... </motion>` (5 Hz, zero vocab resize for `Ministral-3-8B`).
 - **Run 1 (no part standardization, 80 epochs on 1,463 train / 266 val):**
   - Body/hands excelled (`body=0.0557`, `lh=0.0382`, `rh=0.0412`, `palm_acc=95.3%`, util `97%/94%/97%`), **but `face` collapsed (`util=0.3%`, `yaw_r=-0.03`, `brow_r=-0.02`)** due to ~10× smaller raw facial coordinate variance.
-- **Run 2 (with per-part `(mean, std)` normalization buffers + differentiable facial NMM L1 loss, commit `e2838894`):**
-  - **By Epoch 60/80:** `body=0.0641` (97% util), `lh=0.0375` (99% util), `rh=0.0402` (97% util), **`face=0.0085` (4.5× sharper, `99%` util!)**, **`palm_acc=95.4%`**, **`yaw_r=0.91`**, **`brow_r=0.50`** (finishing Epoch 80 on Kaggle; upload `/kaggle/working/fsq_ceiling_b_v2` to `iamaakar/asl` before closing session).
+- **Run 2 (with per-part `(mean, std)` normalization buffers + differentiable facial NMM L1 loss, commit `e2838894`, 80 epochs, 297.0s on 1× T4):**
+  - **Final Epoch 80 (`val_clips=266`):** `body_mpjpe=0.06296` (**96.7%** util), `lhand_local_mpjpe=0.03683` (**99.4%** util), `rhand_local_mpjpe=0.03965` (**97.5%** util), **`face_local_mpjpe=0.00832` (4.6× sharper, `99.3%` util!)**, **`palm_facing_acc=95.36%`**, **`nmm_head_yaw_corr=0.9138`**, **`nmm_brow_raise_corr=0.4945`**. (Upload `/kaggle/working/fsq_ceiling_b_v2` to `iamaakar/asl` under `tokenizer/fsq_ceiling_b_v2`.)
 
 ### Gate 1 — External Judges, Nebius Gloss Pipeline & Halo Configs (BUILT & TESTED)
 - All 14 unit tests passing across `asl_puppet/tests/` (commits `ee11fb48`, `596ee858`, `a362596a`):
