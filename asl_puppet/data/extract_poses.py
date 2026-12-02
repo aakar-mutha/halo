@@ -223,6 +223,23 @@ class RTMLibWholeBodyExtractor:
     """Thin wrapper over ``rtmlib.Wholebody`` pinned to one GPU (or CPU)."""
 
     def __init__(self, *, mode: str = "balanced", device: str = "cuda", backend: str = "onnxruntime") -> None:
+        if device == "cuda" and backend == "onnxruntime":
+            import onnxruntime as ort
+
+            # onnxruntime-gpu >= 1.21 needs preload_dlls() on Kaggle/Colab so it finds pip-installed cuDNN/cuBLAS
+            if hasattr(ort, "preload_dlls"):
+                try:
+                    ort.preload_dlls()
+                except Exception as exc:
+                    logger.warning("onnxruntime.preload_dlls() failed: %s", exc)
+            providers = ort.get_available_providers()
+            if "CUDAExecutionProvider" not in providers:
+                raise RuntimeError(
+                    f"Requested device='cuda', but CUDAExecutionProvider is unavailable (got {providers}). "
+                    f"Run `pip uninstall -y onnxruntime && pip install --force-reinstall onnxruntime-gpu` "
+                    f"and ensure CUDA/cuDNN libs are on LD_LIBRARY_PATH."
+                )
+
         from rtmlib import Wholebody
 
         self.model = Wholebody(
@@ -231,6 +248,18 @@ class RTMLibWholeBodyExtractor:
             backend=backend,
             device=device,
         )
+        if device == "cuda" and backend == "onnxruntime":
+            # Verify neither det nor pose silently fell back to CPUExecutionProvider
+            for sub_name in ("det_model", "pose_model"):
+                sub = getattr(self.model, sub_name, None)
+                sess = getattr(sub, "session", None)
+                if sess is not None:
+                    active = sess.get_providers()
+                    if "CUDAExecutionProvider" not in active:
+                        raise RuntimeError(
+                            f"rtmlib.{sub_name} silently fell back to {active} instead of CUDAExecutionProvider. "
+                            f"Check LD_LIBRARY_PATH for libcudnn.so.9 / libcublasLt.so.12."
+                        )
 
     def extract_frames(self, frames_bgr: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
         t_len = len(frames_bgr)
