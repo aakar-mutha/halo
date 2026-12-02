@@ -135,6 +135,11 @@ def test_canonicalize_enforces_fixed_bones_and_detects_nmms():
     np.testing.assert_allclose(l_fore, CANONICAL_FOREARM, atol=1e-4)
     np.testing.assert_allclose(r_fore, CANONICAL_FOREARM, atol=1e-4)
 
+    # Default mode (enforce_bone_lengths=False) preserves foreshortened 2D arm lengths
+    c_default = canonicalize_wholebody_clip(kps_neutral, scs, fps=15.0)
+    default_fore = np.linalg.norm(c_default.xy[:, IDX_LWRIST] - c_default.xy[:, IDX_LELBOW], axis=-1)
+    assert not np.allclose(default_fore, CANONICAL_FOREARM, atol=1e-2)
+
     # NMM discrimination: brow raise fires on YN-Q, headshake fires on Negation
     assert c_ynq.stats["brow_raise_delta_p95"] > c_neutral.stats["brow_raise_delta_p95"] + 0.15
     assert c_neg.stats["headshake_score"] > c_neutral.stats["headshake_score"] + 0.5

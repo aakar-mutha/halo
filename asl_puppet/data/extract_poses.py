@@ -220,9 +220,17 @@ def sample_video_frames(video_path: Path, target_fps: float, max_frames: int | N
 
 
 class RTMLibWholeBodyExtractor:
-    """Thin wrapper over ``rtmlib.Wholebody`` pinned to one GPU (or CPU)."""
+    """Thin wrapper over ``rtmlib.Wholebody`` pinned to one GPU (or CPU), with optional bbox caching."""
 
-    def __init__(self, *, mode: str = "balanced", device: str = "cuda", backend: str = "onnxruntime") -> None:
+    def __init__(
+        self,
+        *,
+        mode: str = "balanced",
+        device: str = "cuda",
+        backend: str = "onnxruntime",
+        det_every: int = 15,
+    ) -> None:
+        self.det_every = max(int(det_every), 1)
         if device == "cuda" and backend == "onnxruntime":
             import onnxruntime as ort
 
@@ -261,12 +269,40 @@ class RTMLibWholeBodyExtractor:
                             f"Check LD_LIBRARY_PATH for libcudnn.so.9 / libcublasLt.so.12."
                         )
 
+    def _expand_bboxes(self, bboxes: np.ndarray, h: int, w: int, pad: float = 0.08) -> np.ndarray:
+        """Slightly expand cached detector bboxes so signer arm swings stay inside between detector refreshes."""
+        if bboxes is None or len(bboxes) == 0:
+            return bboxes
+        out = np.asarray(bboxes, dtype=np.float32).copy()
+        bw = out[:, 2] - out[:, 0]
+        bh = out[:, 3] - out[:, 1]
+        out[:, 0] = np.clip(out[:, 0] - bw * pad, 0.0, float(w - 1))
+        out[:, 1] = np.clip(out[:, 1] - bh * pad, 0.0, float(h - 1))
+        out[:, 2] = np.clip(out[:, 2] + bw * pad, 0.0, float(w - 1))
+        out[:, 3] = np.clip(out[:, 3] + bh * pad, 0.0, float(h - 1))
+        return out
+
     def extract_frames(self, frames_bgr: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
         t_len = len(frames_bgr)
         kps = np.zeros((t_len, 133, 2), dtype=np.float32)
         scs = np.zeros((t_len, 133), dtype=np.float32)
+
+        det_model = getattr(self.model, "det_model", None)
+        pose_model = getattr(self.model, "pose_model", None)
+        use_cached_det = self.det_every > 1 and det_model is not None and pose_model is not None
+        cached_bboxes = None
+
         for t, frame in enumerate(frames_bgr):
-            raw_kps, raw_scs = self.model(frame)
+            if use_cached_det:
+                if cached_bboxes is None or (t % self.det_every == 0):
+                    raw_bboxes = det_model(frame)
+                    if raw_bboxes is not None and len(raw_bboxes) > 0:
+                        cached_bboxes = self._expand_bboxes(raw_bboxes, frame.shape[0], frame.shape[1])
+                    else:
+                        cached_bboxes = [[0.0, 0.0, float(frame.shape[1]), float(frame.shape[0])]]
+                raw_kps, raw_scs = pose_model(frame, bboxes=cached_bboxes)
+            else:
+                raw_kps, raw_scs = self.model(frame)
             kp, sc = _select_primary_person(raw_kps, raw_scs)
             kps[t] = kp
             scs[t] = sc
@@ -319,6 +355,8 @@ def _worker_run(
     target_fps: float,
     max_frames: int | None,
     rtmlib_mode: str,
+    det_every: int,
+    conf_thresh: float,
     shard_size: int,
     enforce_bone_lengths: bool,
     viewer_limit: int,
@@ -332,7 +370,7 @@ def _worker_run(
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    extractor = RTMLibWholeBodyExtractor(mode=rtmlib_mode, device=device)
+    extractor = RTMLibWholeBodyExtractor(mode=rtmlib_mode, device=device, det_every=det_every)
     zf = zipfile.ZipFile(zip_path, "r") if zip_path is not None else None
 
     rows_buf: list[dict[str, Any]] = []
@@ -378,6 +416,7 @@ def _worker_run(
                         kps,
                         scs,
                         fps=eff_fps,
+                        conf_thresh=conf_thresh,
                         enforce_bone_lengths=enforce_bone_lengths,
                     )
                     rows_buf.append(canonical_clip_to_parquet_row(spec, clip))
@@ -443,9 +482,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-clips", type=int, default=None, help="Optional cap for Gate-0 sample runs (e.g. 100).")
     p.add_argument("--filter-nmm-slice", action="store_true", help="Keep only question/negation sentences.")
     p.add_argument("--rtmlib-mode", choices=["lightweight", "balanced", "performance"], default="balanced")
+    p.add_argument("--det-every", type=int, default=15, help="Run YOLOX person detector every N frames (15 = 1 Hz; ~2-3x speedup on fixed cameras).")
+    p.add_argument("--conf-thresh", type=float, default=0.55, help="RTMW SimCC keypoint validity threshold.")
     p.add_argument("--gpus", type=str, default="0", help="Comma-separated GPU IDs (e.g. '0,1' on Kaggle T4x2) or 'cpu'.")
     p.add_argument("--shard-size", type=int, default=500, help="Clips per Parquet shard.")
-    p.add_argument("--no-fixed-bones", action="store_true", help="Keep raw normalized arm lengths instead of retargeting.")
+    p.add_argument("--fixed-bones", action="store_true", help="Force fixed 2D arm lengths (off by default to preserve 3D foreshortening & ASL location).")
     p.add_argument("--export-viewer-json", type=Path, default=None, help="Path to write merged Gate-0 D3 viewer JSON.")
     p.add_argument("--max-viewer-clips", type=int, default=50, help="Max clips included in the viewer JSON bundle.")
     return p.parse_args()
@@ -475,7 +516,8 @@ def main() -> None:
 
     print(
         f"Extracting {len(specs)} {args.dataset}/{args.split} clips across {n_workers} worker(s) "
-        f"(gpus={gpu_list[:n_workers]}, target_fps={args.target_fps}, mode={args.rtmlib_mode})",
+        f"(gpus={gpu_list[:n_workers]}, target_fps={args.target_fps}, mode={args.rtmlib_mode}, "
+        f"det_every={args.det_every}, fixed_bones={args.fixed_bones}, conf_thresh={args.conf_thresh})",
         flush=True,
     )
 
@@ -490,8 +532,10 @@ def main() -> None:
                 target_fps=args.target_fps,
                 max_frames=args.max_frames,
                 rtmlib_mode=args.rtmlib_mode,
+                det_every=args.det_every,
+                conf_thresh=args.conf_thresh,
                 shard_size=args.shard_size,
-                enforce_bone_lengths=not args.no_fixed_bones,
+                enforce_bone_lengths=args.fixed_bones,
                 viewer_limit=per_worker_viewer,
             )
         ]
@@ -506,8 +550,10 @@ def main() -> None:
                         "target_fps": args.target_fps,
                         "max_frames": args.max_frames,
                         "rtmlib_mode": args.rtmlib_mode,
+                        "det_every": args.det_every,
+                        "conf_thresh": args.conf_thresh,
                         "shard_size": args.shard_size,
-                        "enforce_bone_lengths": not args.no_fixed_bones,
+                        "enforce_bone_lengths": args.fixed_bones,
                         "viewer_limit": per_worker_viewer,
                     },
                 )

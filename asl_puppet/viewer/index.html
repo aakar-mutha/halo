@@ -556,14 +556,14 @@ class PuppetPanel {
     this.torsoPoly.attr("d", closeLine([rSh, lSh, lHip, rHip]));
     this.neckLine.attr("x1", midSh[0]).attr("y1", midSh[1]).attr("x2", jawMid[0]).attr("y2", jawMid[1] - 0.04);
 
-    // Face
+    // Face with smooth rounded head crown
     const face = pts.slice(55, 123);
-    const topForehead = [
-      [face[16][0], face[16][1] - 0.16],
-      [(face[0][0] + face[16][0]) / 2, Math.min(face[19][1], face[24][1]) - 0.15],
-      [face[0][0], face[0][1] - 0.16],
-    ];
-    this.jawPath.attr("d", closeLine([...face.slice(0, 17), ...topForehead]));
+    const jawLeft = face[16], jawRight = face[0];
+    const crownX = (jawLeft[0] + jawRight[0]) / 2;
+    const browTop = Math.min(face[19][1], face[24][1]);
+    const crownY = browTop - 0.24;
+    const jawStr = lineGen(face.slice(0, 17));
+    this.jawPath.attr("d", `${jawStr} Q ${jawLeft[0].toFixed(3)},${crownY.toFixed(3)} ${crownX.toFixed(3)},${(crownY + 0.02).toFixed(3)} Q ${jawRight[0].toFixed(3)},${crownY.toFixed(3)} ${jawRight[0].toFixed(3)},${jawRight[1].toFixed(3)} Z`);
     this.nosePath.attr("d", lineGen(face.slice(27, 36)));
     this.reyePath.attr("d", closeLine(face.slice(36, 42)));
     this.leyePath.attr("d", closeLine(face.slice(42, 48)));

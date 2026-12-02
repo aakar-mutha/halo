@@ -305,12 +305,17 @@ def canonicalize_wholebody_clip(
     scores_133: np.ndarray,
     *,
     fps: float = 15.0,
-    conf_thresh: float = 0.30,
+    conf_thresh: float = 0.55,
     max_gap: int = 8,
     smooth: bool = True,
-    enforce_bone_lengths: bool = True,
+    enforce_bone_lengths: bool = False,
 ) -> CanonicalClip:
-    """Full Gate-0 canonicalization pipeline: pack -> interpolate -> normalize -> smooth -> retarget -> NMMs."""
+    """Full Gate-0 canonicalization pipeline: pack -> interpolate -> normalize -> smooth -> (optional retarget) -> NMMs.
+
+    Defaults keep true normalized 2D elbow/wrist coordinates (``enforce_bone_lengths=False``) so 3D arm
+    foreshortening and ASL body-location anchors (chin, chest, forehead) are preserved, and use
+    ``conf_thresh=0.55`` calibrated to RTMW SimCC confidence percentiles.
+    """
     xy, conf = extract_wholebody_parts(keypoints_133, scores_133)
 
     # Raw validity diagnostics before interpolation
