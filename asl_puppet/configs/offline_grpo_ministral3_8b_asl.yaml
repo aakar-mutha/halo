@@ -1,0 +1,62 @@
+# Stage 2 Offline GRPO — Ministral-3-8B ASL Puppet Post-Training (untouched Halo core, public-image safe)
+# Track: ft-mistral | Verified against examples/grpo/offline/ministral3/offline-grpo-ministral3-8b-gsm8k.yaml
+# Rollouts are generated from Stage-1 SFT via vLLM and scored deterministically by
+# asl_puppet/data/build_halo_datasets.py::score_grpo_completion into (prompt, completions, rewards).
+# Launch (1 node, 4-8 GPUs):
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True halo launch grpo/offline asl_puppet/configs/offline_grpo_ministral3_8b_asl.yaml -n 8
+
+# --- Model (Stage-1 SFT checkpoint) ---
+model_name_or_path: checkpoints/sft-ministral3-8b-asl-puppet
+use_liger_kernel: false
+
+# --- Dataset (pre-scored K=8 rollouts per prompt) ---
+dataset:
+- iamaakar/asl@offline_grpo_r1
+test_size: 0.05
+
+# --- Offline GRPO Hyperparameters ---
+advantage_method: quantile_norm
+loss_type: dapo
+kl_beta: 0.02                         # KL anchor preserves Stage-1 general capabilities (Competition Step 4)
+initial_min_log_prob: -0.5            # ramps smoothly down to prevent probability collapse
+min_log_prob: -3.0
+drop_degenerate_groups: true
+
+# --- Training ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 1.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+seed: 42
+
+# --- Sequence Lengths ---
+max_prompt_length: 512
+max_completion_length: 1536
+
+# --- Output ---
+output_dir: checkpoints/grpo-ministral3-8b-asl-puppet
+save_steps: 100
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+
+# --- PEFT ---
+use_peft: false

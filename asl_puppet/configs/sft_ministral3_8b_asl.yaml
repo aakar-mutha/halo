@@ -1,0 +1,55 @@
+# Stage 1 SFT — Ministral-3-8B English -> ASL Gloss + NMM + Discrete Motion Codes (+ 20% General Replay)
+# Track: ft-mistral | Verified against examples/sft/ministral3/ministral3-8b-ultrachat-full.yaml
+# Launch (1 node, 4-8 GPUs):
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True halo launch sft asl_puppet/configs/sft_ministral3_8b_asl.yaml -n 8
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false               # Liger has no applier for Mistral3ForConditionalGeneration
+
+# --- Dataset (public HF dataset iamaakar/asl once Stage-1 SFT split is pushed) ---
+dataset:
+- iamaakar/asl@sft_train
+conversation_field: messages
+test_size: 0.02
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+num_train_epochs: 2.0
+gradient_accumulation_steps: 4
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 1.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 0.05
+seed: 42
+
+# --- Sequence Length & Packing ---
+max_length: 4096
+# Text-only packing keeps documents isolated on ministral3 (agent-docs/models/ministral3.md)
+packing: true
+
+# --- Output ---
+output_dir: checkpoints/sft-ministral3-8b-asl-puppet
+eval_strategy: steps
+eval_steps: 100
+save_steps: 200
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 4
+
+# --- PEFT ---
+use_peft: false
+
+# --- Tokens & Chat Template ---
+# Every ASL row carries an explicit fixed system prompt so Ministral-3 never injects today's date.
+assistant_message_template: "[/INST]"
