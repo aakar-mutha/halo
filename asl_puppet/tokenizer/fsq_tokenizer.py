@@ -186,7 +186,11 @@ class _ResConv1dBlock(nn.Module):
 
 
 class PartFSQAutoencoder(nn.Module):
-    """Temporal 1D-CNN encoder + FSQ bottleneck + transposed-conv decoder for one body part."""
+    """Temporal 1D-CNN encoder + FSQ bottleneck + transposed-conv decoder for one body part.
+
+    Stores per-channel ``in_mean`` and ``in_std`` buffers so low-amplitude signals (like facial
+    eyebrow raises and head yaw) train at unit variance without collapsing the FSQ codebook.
+    """
 
     def __init__(self, in_dim: int, levels: tuple[int, ...], *, stride: int = 3, hidden_dim: int = 192) -> None:
         super().__init__()
@@ -194,6 +198,9 @@ class PartFSQAutoencoder(nn.Module):
         self.stride = stride
         self.fsq = FiniteScalarQuantizer(levels)
         latent_dim = len(levels)
+
+        self.register_buffer("in_mean", torch.zeros(in_dim, dtype=torch.float32))
+        self.register_buffer("in_std", torch.ones(in_dim, dtype=torch.float32))
 
         self.encoder = nn.Sequential(
             nn.Conv1d(in_dim, hidden_dim, kernel_size=3, padding=1),
@@ -218,6 +225,10 @@ class PartFSQAutoencoder(nn.Module):
             nn.Conv1d(hidden_dim, in_dim, kernel_size=3, padding=1),
         )
 
+    def set_norm_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
+        self.in_mean.copy_(mean.to(self.in_mean.device, dtype=torch.float32))
+        self.in_std.copy_(std.to(self.in_std.device, dtype=torch.float32).clamp_min(1e-3))
+
     def _pad_to_stride(self, x: torch.Tensor) -> tuple[torch.Tensor, int]:
         t_orig = x.shape[1]
         rem = t_orig % self.stride
@@ -229,22 +240,24 @@ class PartFSQAutoencoder(nn.Module):
 
     def encode(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode [B, T, D] -> (z_q [B, T', L], indices [B, T'])."""
-        x_pad, _ = self._pad_to_stride(x)
+        x_norm = (x - self.in_mean) / self.in_std
+        x_pad, _ = self._pad_to_stride(x_norm)
         h = self.encoder(x_pad.transpose(1, 2)).transpose(1, 2)
         return self.fsq(h)
 
     def decode_codes(self, z_q: torch.Tensor, target_len: int | None = None) -> torch.Tensor:
-        out = self.decoder(z_q.transpose(1, 2)).transpose(1, 2)
+        out_norm = self.decoder(z_q.transpose(1, 2)).transpose(1, 2)
         if target_len is not None:
-            out = out[:, :target_len, :]
-        return out
+            out_norm = out_norm[:, :target_len, :]
+        return out_norm * self.in_std + self.in_mean
 
     def decode_indices(self, indices: torch.Tensor, target_len: int | None = None) -> torch.Tensor:
         z_q = self.fsq.indices_to_codes(indices)
         return self.decode_codes(z_q, target_len=target_len)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        x_pad, t_orig = self._pad_to_stride(x)
+        x_norm = (x - self.in_mean) / self.in_std
+        x_pad, t_orig = self._pad_to_stride(x_norm)
         h = self.encoder(x_pad.transpose(1, 2)).transpose(1, 2)
         z_q, indices = self.fsq(h)
         recon = self.decode_codes(z_q, target_len=t_orig)
@@ -297,6 +310,48 @@ class FactoredASLTokenizer(nn.Module):
         recon_xy = merge_canonical_parts(recon_parts)
         return recon_xy, target_parts, recon_parts, indices
 
+    def fit_norm_stats(self, clips_xy: list[np.ndarray]) -> None:
+        """Compute per-part channel mean/std on training clips so every part (including face NMMs) has unit scale."""
+        buckets: dict[str, list[np.ndarray]] = {name: [] for name in PART_NAMES}
+        for xy in clips_xy:
+            t = torch.from_numpy(np.asarray(xy, dtype=np.float32))
+            parts = split_canonical_parts(t)
+            for name in PART_NAMES:
+                buckets[name].append(parts[name].numpy())
+        for name in PART_NAMES:
+            cat = np.concatenate(buckets[name], axis=0)  # [TotalFrames, D]
+            mean = torch.from_numpy(cat.mean(axis=0).astype(np.float32))
+            # Use a robust floor (at least 10% of part median std) so near-constant dims don't explode
+            raw_std = cat.std(axis=0).astype(np.float32)
+            floor = max(float(np.median(raw_std)) * 0.15, 1e-3)
+            std = torch.from_numpy(np.maximum(raw_std, floor))
+            self.parts[name].set_norm_stats(mean, std)
+
+    @staticmethod
+    def _extract_facial_nmm_torch(face_flat: torch.Tensor) -> torch.Tensor:
+        """Differentiable [B, T, 5] facial NMM vector (brow_raise, brow_furrow, mouth_open, head_yaw, head_roll)."""
+        f = face_flat.reshape(*face_flat.shape[:-1], 68, 2)
+        reye_c = f[..., 36:42, :].mean(dim=-2)
+        leye_c = f[..., 42:48, :].mean(dim=-2)
+        eye_vec = leye_c - reye_c
+        iod = torch.linalg.norm(eye_vec, dim=-1).clamp_min(1e-3)
+
+        rbrow_c = f[..., 17:22, :].mean(dim=-2)
+        lbrow_c = f[..., 22:27, :].mean(dim=-2)
+        brow_raise = 0.5 * ((reye_c[..., 1] - rbrow_c[..., 1]) + (leye_c[..., 1] - lbrow_c[..., 1])) / iod
+        brow_furrow = -torch.linalg.norm(f[..., 22, :] - f[..., 21, :], dim=-1) / iod
+
+        mouth_h = 0.5 * (
+            torch.linalg.norm(f[..., 62, :] - f[..., 66, :], dim=-1)
+            + torch.linalg.norm(f[..., 63, :] - f[..., 65, :], dim=-1)
+        )
+        mouth_open = mouth_h / iod
+
+        eye_mid = 0.5 * (reye_c + leye_c)
+        head_yaw = (f[..., 30, 0] - eye_mid[..., 0]) / iod
+        head_roll = torch.atan2(eye_vec[..., 1], eye_vec[..., 0].clamp_min(1e-3))
+        return torch.stack([brow_raise, brow_furrow, mouth_open, head_yaw, head_roll], dim=-1)
+
     def compute_loss(
         self,
         target_parts: dict[str, torch.Tensor],
@@ -304,15 +359,17 @@ class FactoredASLTokenizer(nn.Module):
         mask: torch.Tensor | None = None,
         *,
         vel_weight: float = 0.5,
+        nmm_weight: float = 1.5,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Weighted L1 position + L1 velocity loss per part (L1 fights bimodal handshape averaging)."""
-        part_mult = {"body": 1.0, "lhand": 2.0, "rhand": 2.0, "face": 1.2}
+        """Standardized weighted L1 position + L1 velocity + explicit facial NMM loss."""
+        part_mult = {"body": 1.0, "lhand": 1.5, "rhand": 1.5, "face": 1.2}
         total = torch.tensor(0.0, device=target_parts["body"].device)
         logs: dict[str, float] = {}
 
         for name in PART_NAMES:
-            tgt = target_parts[name]
-            rec = recon_parts[name]
+            std = self.parts[name].in_std
+            tgt = target_parts[name] / std
+            rec = recon_parts[name] / std
             w = self._loss_weights[name].to(tgt.device)
 
             pos_err = (rec - tgt).abs() * w
@@ -336,6 +393,18 @@ class FactoredASLTokenizer(nn.Module):
             total = total + part_mult[name] * p_loss
             logs[f"{name}_l1"] = float(pos_loss.detach().cpu())
             logs[f"{name}_vel"] = float(vel_loss.detach().cpu())
+
+        # Direct facial NMM supervision (eyebrow raise/furrow, mouth aperture, head yaw/roll)
+        nmm_tgt = self._extract_facial_nmm_torch(target_parts["face"])
+        nmm_rec = self._extract_facial_nmm_torch(recon_parts["face"])
+        nmm_err = (nmm_rec - nmm_tgt).abs()
+        if mask is not None:
+            m = mask.unsqueeze(-1).float()
+            nmm_loss = (nmm_err * m).sum() / (m.sum() * nmm_tgt.shape[-1]).clamp_min(1.0)
+        else:
+            nmm_loss = nmm_err.mean()
+        total = total + nmm_weight * nmm_loss
+        logs["face_nmm_l1"] = float(nmm_loss.detach().cpu())
 
         logs["total_loss"] = float(total.detach().cpu())
         return total, logs

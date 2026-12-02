@@ -213,6 +213,7 @@ def main() -> None:
 
     cfg = FSQConfig(stride=args.stride, hidden_dim=args.hidden_dim)
     model = FactoredASLTokenizer(cfg).to(device)
+    model.fit_norm_stats([c["xy"] for c in train_clips])
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model params: {n_params / 1e6:.2f}M | Codebooks: " + ", ".join(f"{k}={cfg.codebook_size(k)}" for k in PART_NAMES), flush=True)
 
