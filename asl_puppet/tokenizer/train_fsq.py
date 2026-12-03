@@ -305,7 +305,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--train-parquet", nargs="+", default=None, help="Parquet file(s), dir(s), or globs.")
     p.add_argument("--val-parquet", nargs="*", default=None, help="Optional separate val Parquet path(s).")
     p.add_argument("--output-dir", type=Path, default=None)
-    p.add_argument("--epochs", type=int, default=80)
+    p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--window-frames", type=int, default=90, help="Must be a multiple of stride (default 90 = 6s @ 15fps).")
@@ -313,6 +313,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hidden-dim", type=int, default=192)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--max-viewer-clips", type=int, default=30)
+    p.add_argument("--git-commit", type=str, default="", help="Optional commit SHA override for standalone notebook runs.")
     return p.parse_args()
 
 
@@ -476,7 +477,7 @@ def main() -> None:
     (args.output_dir / "ceiling_b_fsq.json").write_text(json.dumps({"clips": fsq_entries}), encoding="utf-8")
 
     run_meta = {
-        "git_commit": _detect_git_commit(),
+        "git_commit": args.git_commit.strip() or _detect_git_commit(),
         "best_epoch": ckpt["epoch"],
         "split_mode": split_mode,
         "is_val_prototype": is_val_prototype,

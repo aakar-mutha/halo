@@ -86,9 +86,9 @@ class FSQConfig:
     torso_levels: tuple[int, ...] = (4, 4, 3)  # 48 codes (<= 52 -> 1 Tekken token)
     larm_levels: tuple[int, ...] = (8, 8, 8)   # 512 codes (<= 520 -> 2 Tekken tokens)
     rarm_levels: tuple[int, ...] = (8, 8, 8)   # 512 codes (<= 520 -> 2 Tekken tokens)
-    lhand_levels: tuple[int, ...] = (8, 8, 8)  # 512 codes (<= 520 -> 2 Tekken tokens)
-    rhand_levels: tuple[int, ...] = (8, 8, 8)  # 512 codes (<= 520 -> 2 Tekken tokens)
-    face_levels: tuple[int, ...] = (8, 8, 6)   # 384 codes (<= 520 -> 2 Tekken tokens)
+    lhand_levels: tuple[int, ...] = (8, 8, 8)     # 512 codes (<= 520 -> 2 Tekken tokens)
+    rhand_levels: tuple[int, ...] = (8, 8, 8)     # 512 codes (<= 520 -> 2 Tekken tokens)
+    face_levels: tuple[int, ...] = (8, 4, 4, 4)   # 512 codes in 4D (yaw, roll, mouth, brow; <= 520 -> 2 Tekken tokens)
 
     def __post_init__(self) -> None:
         if self.codebook_size("torso") > _NUM_LETTERS:
@@ -125,7 +125,7 @@ class FSQConfig:
             rarm_levels=tuple(int(x) for x in d.get("rarm_levels", (8, 8, 8))),
             lhand_levels=tuple(int(x) for x in d.get("lhand_levels", (8, 8, 8))),
             rhand_levels=tuple(int(x) for x in d.get("rhand_levels", (8, 8, 8))),
-            face_levels=tuple(int(x) for x in d.get("face_levels", (8, 8, 6))),
+            face_levels=tuple(int(x) for x in d.get("face_levels", (8, 4, 4, 4))),
         )
 
 
