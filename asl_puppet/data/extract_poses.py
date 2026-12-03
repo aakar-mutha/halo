@@ -275,17 +275,26 @@ class RTMLibWholeBodyExtractor:
                             f"Check LD_LIBRARY_PATH for libcudnn.so.9 / libcublasLt.so.12."
                         )
 
-    def _expand_bboxes(self, bboxes: np.ndarray, h: int, w: int, pad: float = 0.08) -> np.ndarray:
-        """Slightly expand cached detector bboxes so signer arm swings stay inside between detector refreshes."""
+    def _expand_bboxes(
+        self,
+        bboxes: np.ndarray,
+        h: int,
+        w: int,
+        *,
+        pad_side: float = 0.12,
+        pad_top: float = 0.14,
+        pad_bottom: float = 0.06,
+    ) -> np.ndarray:
+        """Asymmetrically pad cached detector bboxes (more top/side room for signing arms without shrinking hands)."""
         if bboxes is None or len(bboxes) == 0:
             return bboxes
         out = np.asarray(bboxes, dtype=np.float32).copy()
         bw = out[:, 2] - out[:, 0]
         bh = out[:, 3] - out[:, 1]
-        out[:, 0] = np.clip(out[:, 0] - bw * pad, 0.0, float(w - 1))
-        out[:, 1] = np.clip(out[:, 1] - bh * pad, 0.0, float(h - 1))
-        out[:, 2] = np.clip(out[:, 2] + bw * pad, 0.0, float(w - 1))
-        out[:, 3] = np.clip(out[:, 3] + bh * pad, 0.0, float(h - 1))
+        out[:, 0] = np.clip(out[:, 0] - bw * pad_side, 0.0, float(w - 1))
+        out[:, 1] = np.clip(out[:, 1] - bh * pad_top, 0.0, float(h - 1))
+        out[:, 2] = np.clip(out[:, 2] + bw * pad_side, 0.0, float(w - 1))
+        out[:, 3] = np.clip(out[:, 3] + bh * pad_bottom, 0.0, float(h - 1))
         return out
 
     def extract_frames(self, frames_bgr: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:

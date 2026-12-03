@@ -101,26 +101,36 @@ def interpolate_low_confidence(
 
     for j in range(n_pts):
         v = valid[:, j]
-        if v.all() or not v.any():
+        if v.all():
+            continue
+        if not v.any():
+            out_conf[:, j] = 0.0
             continue
         good_idx = np.flatnonzero(v)
-        # Fill leading/trailing edge gaps only if short
+        # Leading edge gap: short -> hold with soft conf; long (> max_gap) -> hold to avoid (0,0) spike, mark conf=0.0
         first_good = int(good_idx[0])
-        if 0 < first_good <= max_gap:
+        if first_good > 0:
             out_xy[:first_good, j] = out_xy[first_good, j]
-            out_conf[:first_good, j] = out_conf[first_good, j] * 0.5
+            out_conf[:first_good, j] = out_conf[first_good, j] * 0.5 if first_good <= max_gap else 0.0
+        # Trailing edge gap: short -> hold with soft conf; long (> max_gap) -> hold to avoid (0,0) spike, mark conf=0.0
         last_good = int(good_idx[-1])
-        if 0 < (t_len - 1 - last_good) <= max_gap:
+        tail_gap = t_len - 1 - last_good
+        if tail_gap > 0:
             out_xy[last_good + 1 :, j] = out_xy[last_good, j]
-            out_conf[last_good + 1 :, j] = out_conf[last_good, j] * 0.5
+            out_conf[last_good + 1 :, j] = out_conf[last_good, j] * 0.5 if tail_gap <= max_gap else 0.0
 
-        # Fill interior gaps <= max_gap via linear interpolation
+        # Interior gaps: <= max_gap -> linear interp; > max_gap -> hold last valid value & mark conf=0.0 (excluded from loss)
         for a, b in zip(good_idx[:-1], good_idx[1:], strict=True):
             gap = int(b - a - 1)
-            if 0 < gap <= max_gap:
+            if gap <= 0:
+                continue
+            if gap <= max_gap:
                 alpha = np.linspace(0.0, 1.0, gap + 2, dtype=np.float32)[1:-1, None]
                 out_xy[a + 1 : b, j] = (1.0 - alpha) * out_xy[a, j] + alpha * out_xy[b, j]
                 out_conf[a + 1 : b, j] = 0.5 * (out_conf[a, j] + out_conf[b, j]) * 0.7
+            else:
+                out_xy[a + 1 : b, j] = out_xy[a, j]
+                out_conf[a + 1 : b, j] = 0.0
 
     return out_xy, out_conf
 

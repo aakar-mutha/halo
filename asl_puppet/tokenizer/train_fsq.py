@@ -79,6 +79,20 @@ def load_parquet_clips(paths: list[str]) -> list[dict[str, Any]]:
             xy = np.frombuffer(r["xy_f16"], dtype=np.float16).reshape(shape).astype(np.float32)
             if xy.shape[0] < 6 or not np.isfinite(xy).all():
                 continue
+            # Frame validity mask: exclude long-gap held frames (conf == 0.0) & extreme >1.0sw glitch spikes from loss
+            valid_mask = np.ones((xy.shape[0],), dtype=np.bool_)
+            if r.get("conf_f16") is not None:
+                conf = np.frombuffer(r["conf_f16"], dtype=np.float16).reshape(shape[:2]).astype(np.float32)
+                valid_mask &= (conf > 0.01).all(axis=1)
+            if xy.shape[0] >= 2:
+                jumps = np.linalg.norm(np.diff(xy, axis=0), axis=-1).max(axis=1)
+                bad_j = jumps > 1.0
+                if bad_j.any():
+                    valid_mask[:-1] &= ~bad_j
+                    valid_mask[1:] &= ~bad_j
+            if not valid_mask.any():
+                valid_mask[:] = True
+
             # Backward-compatible: older val_v2 shards stored How2Sign VIDEO_ID in `signer_id`
             vid = str(r.get("video_id") or r.get("signer_id") or "").strip()
             clips.append(
@@ -91,6 +105,7 @@ def load_parquet_clips(paths: list[str]) -> list[dict[str, Any]]:
                     "nmm_tag": r.get("nmm_text_hint", "neutral"),
                     "fps": float(r.get("fps", 15.0)),
                     "xy": xy,
+                    "valid_mask": valid_mask,
                 }
             )
     return clips
@@ -193,19 +208,23 @@ class PoseWindowDataset(Dataset):
         return len(self.clips)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        xy = self.clips[idx]["xy"]
+        clip = self.clips[idx]
+        xy = clip["xy"]
         t_len = xy.shape[0]
+        v_mask = clip.get("valid_mask")
+        if v_mask is None or len(v_mask) != t_len:
+            v_mask = np.ones((t_len,), dtype=np.bool_)
         w = self.window_frames
 
         if t_len >= w:
             start = random.randint(0, t_len - w) if self.train else 0
             crop = xy[start : start + w]
-            mask = np.ones((w,), dtype=np.bool_)
+            mask = v_mask[start : start + w].astype(np.bool_, copy=True)
         else:
             pad = w - t_len
             crop = np.concatenate([xy, np.repeat(xy[-1:], pad, axis=0)], axis=0)
             mask = np.zeros((w,), dtype=np.bool_)
-            mask[:t_len] = True
+            mask[:t_len] = v_mask
 
         return torch.from_numpy(crop.astype(np.float32)), torch.from_numpy(mask)
 

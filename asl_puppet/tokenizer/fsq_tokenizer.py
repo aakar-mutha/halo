@@ -358,6 +358,9 @@ class FactoredASLTokenizer(nn.Module):
             }
         )
         self._loss_weights = self._build_loss_weights()
+        # Data-driven NMM scale buffers (populated in fit_norm_stats) so facial NMM loss matches standardized part scale
+        self.register_buffer("nmm_std", torch.tensor([0.05, 0.05, 0.05, 0.10, 0.10], dtype=torch.float32))
+        self.register_buffer("nmm_dyn_std", torch.tensor([0.04, 0.04, 0.04, 0.08, 0.08], dtype=torch.float32))
 
     def _build_loss_weights(self) -> dict[str, torch.Tensor]:
         weights: dict[str, torch.Tensor] = {}
@@ -421,6 +424,19 @@ class FactoredASLTokenizer(nn.Module):
                 rms_std = max(float(np.sqrt(np.mean(raw_std**2))), 1e-3)
                 std = torch.full_like(mean, rms_std)
             self.parts[name].set_norm_stats(mean, std)
+
+        # Fit global and within-clip demeaned std for the 5 facial NMM channels [brow_raise, brow_furrow, mouth, yaw, roll]
+        nmm_all: list[np.ndarray] = []
+        nmm_dyn: list[np.ndarray] = []
+        for f_np in buckets["face"]:
+            f_t = torch.from_numpy(f_np).unsqueeze(0)  # [1, T, 136]
+            nmm_t = self._extract_facial_nmm_torch(f_t)[0].numpy()  # [T, 5]
+            nmm_all.append(nmm_t)
+            nmm_dyn.append(nmm_t - nmm_t.mean(axis=0, keepdims=True))
+        cat_nmm = np.concatenate(nmm_all, axis=0)
+        cat_dyn = np.concatenate(nmm_dyn, axis=0)
+        self.nmm_std.copy_(torch.from_numpy(np.maximum(cat_nmm.std(axis=0).astype(np.float32), 1e-2)).to(self.nmm_std.device))
+        self.nmm_dyn_std.copy_(torch.from_numpy(np.maximum(cat_dyn.std(axis=0).astype(np.float32), 1e-2)).to(self.nmm_dyn_std.device))
 
     @staticmethod
     def _extract_facial_nmm_torch(face_flat: torch.Tensor) -> torch.Tensor:
@@ -496,18 +512,32 @@ class FactoredASLTokenizer(nn.Module):
             logs[f"{name}_l1"] = float(pos_loss.detach().cpu())
             logs[f"{name}_vel"] = float(vel_loss.detach().cpu())
 
-        # Direct facial NMM supervision: 3x on brow_raise & brow_furrow (lowest-amplitude ASL question cues)
+        # Direct facial NMM supervision: standardized frame-level + within-clip demeaned dynamic shape loss
+        # Scaling by data-driven nmm_std / nmm_dyn_std puts brow raise/furrow on par with standardized part losses.
         nmm_tgt = self._extract_facial_nmm_torch(target_parts["face"])
         nmm_rec = self._extract_facial_nmm_torch(recon_parts["face"])
         nmm_w = torch.tensor([3.0, 2.5, 1.0, 1.5, 1.0], device=nmm_tgt.device, dtype=torch.float32)
-        nmm_err = (nmm_rec - nmm_tgt).abs() * nmm_w
+        dyn_w = torch.tensor([4.0, 3.0, 1.0, 1.5, 1.5], device=nmm_tgt.device, dtype=torch.float32)
+
+        nmm_err = ((nmm_rec - nmm_tgt).abs() / self.nmm_std) * nmm_w
         if mask is not None:
             m = mask.unsqueeze(-1).float()
+            denom = m.sum(dim=1, keepdim=True).clamp_min(1.0)
+            tgt_mean = (nmm_tgt * m).sum(dim=1, keepdim=True) / denom
+            rec_mean = (nmm_rec * m).sum(dim=1, keepdim=True) / denom
+            dyn_err = (((nmm_rec - rec_mean) - (nmm_tgt - tgt_mean)).abs() / self.nmm_dyn_std) * dyn_w
             nmm_loss = (nmm_err * m).sum() / (m.sum() * nmm_w.sum()).clamp_min(1.0)
+            nmm_dyn_loss = (dyn_err * m).sum() / (m.sum() * dyn_w.sum()).clamp_min(1.0)
         else:
-            nmm_loss = nmm_err.mean()
-        total = total + nmm_weight * nmm_loss
+            tgt_mean = nmm_tgt.mean(dim=1, keepdim=True)
+            rec_mean = nmm_rec.mean(dim=1, keepdim=True)
+            dyn_err = (((nmm_rec - rec_mean) - (nmm_tgt - tgt_mean)).abs() / self.nmm_dyn_std) * dyn_w
+            nmm_loss = nmm_err.sum(dim=-1).mean() / nmm_w.sum()
+            nmm_dyn_loss = dyn_err.sum(dim=-1).mean() / dyn_w.sum()
+
+        total = total + (0.4 * nmm_weight) * nmm_loss + (0.6 * nmm_weight) * nmm_dyn_loss
         logs["face_nmm_l1"] = float(nmm_loss.detach().cpu())
+        logs["face_nmm_dyn_l1"] = float(nmm_dyn_loss.detach().cpu())
 
         logs["total_loss"] = float(total.detach().cpu())
         return total, logs

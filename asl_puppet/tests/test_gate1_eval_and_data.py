@@ -42,6 +42,12 @@ def test_dtw_metrics_zero_error_on_identical_and_bootstrap():
     assert m_same["rhand_local_dtw_mpjpe"] < 1e-5
     assert m_same["palm_facing_dtw_acc"] == 1.0
     assert m_same["duration_ratio"] == 1.0
+    assert m_same["nmm_match"] == 1.0
+
+    # Compound & wh-q / topic NMM scoring (wh-q uses brow_furrow, compound scores both tags)
+    for tag in ("wh-q", "wh-q+neg", "yn-q+neg", "topic:brow-raise"):
+        mt = compute_clip_pose_metrics(clip, clip, fps=15.0, nmm_hint=tag)
+        assert "pred_brow_furrow_delta" in mt and 0.0 <= mt["nmm_match"] <= 1.0
 
     # Time-warped version (2x slower) still aligns with near-zero DTW error
     warped = np.repeat(clip, 2, axis=0)

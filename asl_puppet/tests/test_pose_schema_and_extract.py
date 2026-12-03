@@ -91,16 +91,23 @@ def _make_synthetic_wholebody(t_len: int = 30, *, brow_raise_delta: float = 0.0,
 
 
 def test_interpolate_low_confidence_fills_short_gaps():
-    xy = np.zeros((10, 2, 2), dtype=np.float32)
-    xy[:, 0, 0] = np.arange(10, dtype=np.float32)
-    conf = np.ones((10, 2), dtype=np.float32)
-    # Drop frames 4 and 5 on joint 0
+    xy = np.zeros((16, 2, 2), dtype=np.float32)
+    xy[:, 0, 0] = np.arange(16, dtype=np.float32)
+    xy[:, 1, 0] = 5.0
+    conf = np.ones((16, 2), dtype=np.float32)
+    # Short gap (2 frames <= max_gap=4) on joint 0 -> linearly interpolated with nonzero conf
     xy[4:6, 0] = 0.0
     conf[4:6, 0] = 0.05
+    # Long gap (6 frames > max_gap=4) on joint 1 -> held at last valid value (no 0,0 spike!) with conf=0.0
+    xy[5:11, 1] = 0.0
+    conf[5:11, 1] = 0.02
 
-    out_xy, _ = interpolate_low_confidence(xy, conf, conf_thresh=0.3, max_gap=4)
+    out_xy, out_conf = interpolate_low_confidence(xy, conf, conf_thresh=0.3, max_gap=4)
     np.testing.assert_allclose(out_xy[4, 0, 0], 4.0, atol=1e-4)
     np.testing.assert_allclose(out_xy[5, 0, 0], 5.0, atol=1e-4)
+    assert out_conf[4, 0] > 0.3 and out_conf[5, 0] > 0.3
+    np.testing.assert_allclose(out_xy[5:11, 1, 0], 5.0, atol=1e-4)
+    np.testing.assert_allclose(out_conf[5:11, 1], 0.0, atol=1e-6)
 
 
 def test_one_euro_reduces_jitter():

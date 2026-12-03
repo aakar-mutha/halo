@@ -130,6 +130,8 @@ def compute_clip_pose_metrics(
             "ref_headshake": 0.0,
             "pred_brow_raise_delta": 0.0,
             "ref_brow_raise_delta": 0.0,
+            "pred_brow_furrow_delta": 0.0,
+            "ref_brow_furrow_delta": 0.0,
             "nmm_match": 0.0,
         }
 
@@ -191,14 +193,26 @@ def compute_clip_pose_metrics(
     ref_hs = _headshake_energy(nmm_r["head_yaw"])
     pred_br = float(np.percentile(nmm_p["brow_raise"], 95) - np.percentile(nmm_p["brow_raise"], 10))
     ref_br = float(np.percentile(nmm_r["brow_raise"], 95) - np.percentile(nmm_r["brow_raise"], 10))
+    pred_bf = float(np.percentile(nmm_p["brow_furrow"], 95) - np.percentile(nmm_p["brow_furrow"], 10))
+    ref_bf = float(np.percentile(nmm_r["brow_furrow"], 95) - np.percentile(nmm_r["brow_furrow"], 10))
 
-    # NMM consistency score: rewards matching headshake on neg and brow_raise on questions
-    if "neg" in nmm_hint:
-        nmm_match = float(np.clip(pred_hs / max(ref_hs, 0.12), 0.0, 1.0))
-    elif "yn-q" in nmm_hint or "wh-q" in nmm_hint:
-        nmm_match = float(np.clip(1.0 - abs(pred_br - ref_br) / max(ref_br, 0.12), 0.0, 1.0))
+    # NMM consistency score: evaluates ALL active linguistic tags independently (supports compound tags like wh-q+neg)
+    hint_l = (nmm_hint or "").lower()
+    sub_scores: list[float] = []
+    if "neg" in hint_l:
+        sub_scores.append(float(np.clip(pred_hs / max(ref_hs, 0.12), 0.0, 1.0)))
+    if "wh-q" in hint_l:
+        # ASL wh-questions are marked by furrowed brows (not raised brows)
+        sub_scores.append(float(np.clip(1.0 - abs(pred_bf - ref_bf) / max(ref_bf, 0.12), 0.0, 1.0)))
+    if "yn-q" in hint_l or "topic" in hint_l:
+        sub_scores.append(float(np.clip(1.0 - abs(pred_br - ref_br) / max(ref_br, 0.12), 0.0, 1.0)))
+
+    if sub_scores:
+        nmm_match = float(np.mean(sub_scores))
     else:
-        nmm_match = float(np.clip(1.0 - abs(pred_hs - ref_hs) / 0.35, 0.0, 1.0))
+        hs_neutral = float(np.clip(1.0 - abs(pred_hs - ref_hs) / 0.35, 0.0, 1.0))
+        br_neutral = float(np.clip(1.0 - abs(pred_br - ref_br) / 0.25, 0.0, 1.0))
+        nmm_match = 0.5 * (hs_neutral + br_neutral)
 
     ref_jerk = max(_wrist_jerk(ref_xy, fps), 1e-3)
     pred_jerk = _wrist_jerk(pred_xy, fps)
@@ -222,6 +236,8 @@ def compute_clip_pose_metrics(
         "ref_headshake": ref_hs,
         "pred_brow_raise_delta": pred_br,
         "ref_brow_raise_delta": ref_br,
+        "pred_brow_furrow_delta": pred_bf,
+        "ref_brow_furrow_delta": ref_bf,
         "nmm_match": nmm_match,
     }
 
