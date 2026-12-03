@@ -1,14 +1,30 @@
-"""Factored per-part Finite Scalar Quantization (FSQ) motion tokenizer for ASL Puppet.
+"""Factored 6-part Finite Scalar Quantization (FSQ) motion tokenizer for ASL Puppet.
 
-Splits canonical 123-point poses into four local coordinate spaces so handshapes and facial
-non-manual markers (NMMs) never get washed out by global wrist/head translation:
-  - ``body``  (13 pts, 26 dims): canonical shoulder-centered upper body (carries ASL location & path)
-  - ``lhand`` (20 pts, 40 dims): left fingers relative to left wrist (100% pure handshape & palm orientation)
-  - ``rhand`` (20 pts, 40 dims): right fingers relative to right wrist (100% pure handshape & palm orientation)
-  - ``face``  (68 pts, 136 dims): face landmarks relative to nose tip (100% pure NMMs & head yaw/tilt)
+Splits canonical 123-point poses into six independent coordinate spaces so wrist trajectories
+(ASL location + movement), handshapes, and facial non-manual markers (NMMs) never interfere
+or get washed out by near-static torso landmarks:
+  - ``torso`` (9 pts, 18 dims): nose, eyes, ears, shoulders, hips (role shift & torso lean)
+  - ``larm``  (2 pts,  4 dims): left elbow + left wrist (ASL location & movement path)
+  - ``rarm``  (2 pts,  4 dims): right elbow + right wrist (ASL location & movement path)
+  - ``lhand`` (20 pts, 40 dims): left fingers relative to left wrist (handshape & palm orientation)
+  - ``rhand`` (20 pts, 40 dims): right fingers relative to right wrist (handshape & palm orientation)
+  - ``face``  (68 pts, 136 dims): face landmarks relative to nose tip (NMMs & head yaw/tilt)
 
-Serializes discrete codes to plain ASCII tokens (``B000..B511 L000..L511 R000..R511 F000..F287``)
-so Halo post-trains ``Ministral-3-8B`` with zero vocabulary/embedding resizing.
+Normalization strategy (fixes Run 2 wrist collapse):
+  - ``torso``, ``larm``, ``rarm``, ``lhand``, ``rhand`` use **uniform scalar scale** per part
+    (zero-mean per channel, divided by a single scalar RMS std) so static joints never get
+    artificially up-weighted relative to high-motion wrists/fingertips.
+  - ``face`` alone uses per-channel standardization (with a robust floor) because brow/lid/lip
+    amplitudes are ~10x smaller than the jaw contour.
+
+Compact Tekken-aligned ASCII serialization (zero vocab resize for Ministral-3-8B):
+  - Each 5 Hz step is 11 ASCII chars separated by a space:
+      ``<T><LA><RA><LH><RH><F>``
+    where ``<T>`` is 1 letter (``a-zA-Z``, up to 52 torso codes; ``' <letter>'`` is 1 Tekken token)
+    and each of ``<LA>, <RA>, <LH>, <RH>, <F>`` is 2 chars ``<digit><letter>`` (``0-9`` x ``a-zA-Z``
+    = 520 codes; digits never merge with letters in Tekken's regex).
+  - Exact token rate on Ministral-3 Tekken: **11.00 tokens/step = 55.0 tokens/sec** at 5 Hz
+    (down from 86 tok/sec in the 4-part ``B### L### R### F### |`` format, with 0 cross-part merges).
 """
 
 from __future__ import annotations
@@ -24,28 +40,41 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from asl_puppet.data.pose_schema import (
+    IDX_LELBOW,
     IDX_LWRIST,
     IDX_NOSE,
+    IDX_RELBOW,
     IDX_RWRIST,
     SLICE_BODY,
     SLICE_FACE,
     SLICE_LHAND,
     SLICE_RHAND,
+    _headshake_score,
     compute_palm_facing,
     extract_facial_nmm,
 )
 
-PART_NAMES = ("body", "lhand", "rhand", "face")
-PART_PREFIX = {"body": "B", "lhand": "L", "rhand": "R", "face": "F"}
-PART_DIMS = {"body": 26, "lhand": 40, "rhand": 40, "face": 136}
+PART_NAMES = ("torso", "larm", "rarm", "lhand", "rhand", "face")
+PART_DIMS = {"torso": 18, "larm": 4, "rarm": 4, "lhand": 40, "rhand": 40, "face": 136}
+
+# Indices inside the 13-point upper-body slice (0..12)
+TORSO_BODY_INDICES = (0, 1, 2, 3, 4, 5, 6, 11, 12)  # nose, eyes, ears, shoulders, hips
+HEAD_BODY_INDICES = (0, 1, 2, 3, 4)                # nose, leye, reye, lear, rear (head motion anchor)
+LARM_BODY_INDICES = (IDX_LELBOW, IDX_LWRIST)        # (7, 9)
+RARM_BODY_INDICES = (IDX_RELBOW, IDX_RWRIST)        # (8, 10)
 
 # Fingertip indices within the 20 non-wrist hand joints (original 4, 8, 12, 16, 20 shifted by -1)
 _HAND_TIP_INDICES = (3, 7, 11, 15, 19)
 # Eyebrow (17..26) + mouth (48..67) indices within the 68-pt face
 _FACE_NMM_INDICES = tuple(range(17, 27)) + tuple(range(48, 68))
 
+# Tekken-aligned alphabet: every ' <letter>' is 1 token (52/52) and every '<digit><letter>' is 2 tokens (520 codes)
+_LETTERS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+_LETTER_TO_INT = {ch: i for i, ch in enumerate(_LETTERS)}
+_NUM_LETTERS = len(_LETTERS)  # 52
+
 _MOTION_TAG_RE = re.compile(r"<motion>(.*?)</motion>", re.DOTALL | re.IGNORECASE)
-_TUPLE_RE = re.compile(r"B(\d+)\s+L(\d+)\s+R(\d+)\s+F(\d+)")
+_STEP_TOKEN_RE = re.compile(r"^([a-zA-Z])([0-9])([a-zA-Z])([0-9])([a-zA-Z])([0-9])([a-zA-Z])([0-9])([a-zA-Z])([0-9])([a-zA-Z])$")
 
 
 @dataclass(frozen=True)
@@ -54,10 +83,19 @@ class FSQConfig:
 
     stride: int = 3  # 15 FPS / 3 = 5 Hz motion tokens
     hidden_dim: int = 192
-    body_levels: tuple[int, ...] = (8, 8, 8)   # 512 codes
-    lhand_levels: tuple[int, ...] = (8, 8, 8)  # 512 codes
-    rhand_levels: tuple[int, ...] = (8, 8, 8)  # 512 codes
-    face_levels: tuple[int, ...] = (8, 6, 6)   # 288 codes
+    torso_levels: tuple[int, ...] = (4, 4, 3)  # 48 codes (<= 52 -> 1 Tekken token)
+    larm_levels: tuple[int, ...] = (8, 8, 8)   # 512 codes (<= 520 -> 2 Tekken tokens)
+    rarm_levels: tuple[int, ...] = (8, 8, 8)   # 512 codes (<= 520 -> 2 Tekken tokens)
+    lhand_levels: tuple[int, ...] = (8, 8, 8)  # 512 codes (<= 520 -> 2 Tekken tokens)
+    rhand_levels: tuple[int, ...] = (8, 8, 8)  # 512 codes (<= 520 -> 2 Tekken tokens)
+    face_levels: tuple[int, ...] = (8, 8, 6)   # 384 codes (<= 520 -> 2 Tekken tokens)
+
+    def __post_init__(self) -> None:
+        if self.codebook_size("torso") > _NUM_LETTERS:
+            raise ValueError(f"torso codebook size {self.codebook_size('torso')} exceeds {_NUM_LETTERS}")
+        for part in ("larm", "rarm", "lhand", "rhand", "face"):
+            if self.codebook_size(part) > 10 * _NUM_LETTERS:
+                raise ValueError(f"{part} codebook size {self.codebook_size(part)} exceeds {10 * _NUM_LETTERS}")
 
     def levels_for(self, part: str) -> tuple[int, ...]:
         return getattr(self, f"{part}_levels")
@@ -69,7 +107,9 @@ class FSQConfig:
         return {
             "stride": self.stride,
             "hidden_dim": self.hidden_dim,
-            "body_levels": list(self.body_levels),
+            "torso_levels": list(self.torso_levels),
+            "larm_levels": list(self.larm_levels),
+            "rarm_levels": list(self.rarm_levels),
             "lhand_levels": list(self.lhand_levels),
             "rhand_levels": list(self.rhand_levels),
             "face_levels": list(self.face_levels),
@@ -80,27 +120,42 @@ class FSQConfig:
         return cls(
             stride=int(d.get("stride", 3)),
             hidden_dim=int(d.get("hidden_dim", 192)),
-            body_levels=tuple(int(x) for x in d.get("body_levels", (8, 8, 8))),
+            torso_levels=tuple(int(x) for x in d.get("torso_levels", (4, 4, 3))),
+            larm_levels=tuple(int(x) for x in d.get("larm_levels", (8, 8, 8))),
+            rarm_levels=tuple(int(x) for x in d.get("rarm_levels", (8, 8, 8))),
             lhand_levels=tuple(int(x) for x in d.get("lhand_levels", (8, 8, 8))),
             rhand_levels=tuple(int(x) for x in d.get("rhand_levels", (8, 8, 8))),
-            face_levels=tuple(int(x) for x in d.get("face_levels", (8, 6, 6))),
+            face_levels=tuple(int(x) for x in d.get("face_levels", (8, 8, 6))),
         )
 
 
+def _encode_dl(val: int) -> str:
+    return f"{val // _NUM_LETTERS}{_LETTERS[val % _NUM_LETTERS]}"
+
+
+def _decode_dl(digit_ch: str, letter_ch: str) -> int:
+    return int(digit_ch) * _NUM_LETTERS + _LETTER_TO_INT[letter_ch]
+
+
 def split_canonical_parts(xy: torch.Tensor) -> dict[str, torch.Tensor]:
-    """Convert canonical [..., T, 123, 2] pose tensor into 4 factored local feature tensors [..., T, D]."""
-    body = xy[..., SLICE_BODY, :]  # [..., T, 13, 2]
+    """Convert canonical [..., T, 123, 2] pose tensor into 6 factored feature tensors [..., T, D]."""
+    body = xy[..., SLICE_BODY, :]        # [..., T, 13, 2]
     lhand_raw = xy[..., SLICE_LHAND, :]  # [..., T, 21, 2]
     rhand_raw = xy[..., SLICE_RHAND, :]  # [..., T, 21, 2]
-    face_raw = xy[..., SLICE_FACE, :]  # [..., T, 68, 2]
+    face_raw = xy[..., SLICE_FACE, :]    # [..., T, 68, 2]
 
+    torso = body[..., list(TORSO_BODY_INDICES), :]   # [..., T, 9, 2]
+    larm = body[..., list(LARM_BODY_INDICES), :]     # [..., T, 2, 2] (lelb, lwri)
+    rarm = body[..., list(RARM_BODY_INDICES), :]     # [..., T, 2, 2] (relb, rwri)
     lhand_local = lhand_raw[..., 1:, :] - lhand_raw[..., 0:1, :]  # [..., T, 20, 2]
     rhand_local = rhand_raw[..., 1:, :] - rhand_raw[..., 0:1, :]  # [..., T, 20, 2]
-    face_local = face_raw - face_raw[..., 30:31, :]  # nose tip = index 30
+    face_local = face_raw - face_raw[..., 30:31, :]               # nose tip = index 30
 
     lead = xy.shape[:-2]
     return {
-        "body": body.reshape(*lead, 26),
+        "torso": torso.reshape(*lead, 18),
+        "larm": larm.reshape(*lead, 4),
+        "rarm": rarm.reshape(*lead, 4),
         "lhand": lhand_local.reshape(*lead, 40),
         "rhand": rhand_local.reshape(*lead, 40),
         "face": face_local.reshape(*lead, 136),
@@ -108,12 +163,28 @@ def split_canonical_parts(xy: torch.Tensor) -> dict[str, torch.Tensor]:
 
 
 def merge_canonical_parts(parts: dict[str, torch.Tensor]) -> torch.Tensor:
-    """Reassemble 4 factored local tensors [..., T, D] back into canonical [..., T, 123, 2]."""
-    lead = parts["body"].shape[:-1]
-    body = parts["body"].reshape(*lead, 13, 2)
+    """Reassemble 6 factored tensors [..., T, D] back into canonical [..., T, 123, 2]."""
+    lead = parts["torso"].shape[:-1]
+    torso = parts["torso"].reshape(*lead, 9, 2)
+    larm = parts["larm"].reshape(*lead, 2, 2)
+    rarm = parts["rarm"].reshape(*lead, 2, 2)
     lhand_local = parts["lhand"].reshape(*lead, 20, 2)
     rhand_local = parts["rhand"].reshape(*lead, 20, 2)
     face_local = parts["face"].reshape(*lead, 68, 2)
+
+    # Reconstruct 13-point upper body in canonical COCO order:
+    # 0..6 = torso[0..6], 7 = larm[0], 8 = rarm[0], 9 = larm[1], 10 = rarm[1], 11..12 = torso[7..8]
+    body = torch.cat(
+        [
+            torso[..., :7, :],
+            larm[..., 0:1, :],
+            rarm[..., 0:1, :],
+            larm[..., 1:2, :],
+            rarm[..., 1:2, :],
+            torso[..., 7:, :],
+        ],
+        dim=-2,
+    )
 
     lwrist = body[..., IDX_LWRIST : IDX_LWRIST + 1, :]
     rwrist = body[..., IDX_RWRIST : IDX_RWRIST + 1, :]
@@ -186,11 +257,7 @@ class _ResConv1dBlock(nn.Module):
 
 
 class PartFSQAutoencoder(nn.Module):
-    """Temporal 1D-CNN encoder + FSQ bottleneck + transposed-conv decoder for one body part.
-
-    Stores per-channel ``in_mean`` and ``in_std`` buffers so low-amplitude signals (like facial
-    eyebrow raises and head yaw) train at unit variance without collapsing the FSQ codebook.
-    """
+    """Temporal 1D-CNN encoder + FSQ bottleneck + transposed-conv decoder for one body part."""
 
     def __init__(self, in_dim: int, levels: tuple[int, ...], *, stride: int = 3, hidden_dim: int = 192) -> None:
         super().__init__()
@@ -265,28 +332,44 @@ class PartFSQAutoencoder(nn.Module):
 
 
 class FactoredASLTokenizer(nn.Module):
-    """Four-part FSQ tokenizer (body, lhand, rhand, face) with ASCII string encode/decode."""
+    """Six-part FSQ tokenizer (torso, larm, rarm, lhand, rhand, face) with Tekken-aligned ASCII codes."""
 
     def __init__(self, config: FSQConfig | None = None) -> None:
         super().__init__()
         self.config = config or FSQConfig()
+        # Use lighter hidden_dim for the tiny 4-dim arm and 18-dim torso encoders/decoders
+        part_hidden = {
+            "torso": min(self.config.hidden_dim, 96),
+            "larm": min(self.config.hidden_dim, 128),
+            "rarm": min(self.config.hidden_dim, 128),
+            "lhand": self.config.hidden_dim,
+            "rhand": self.config.hidden_dim,
+            "face": self.config.hidden_dim,
+        }
         self.parts = nn.ModuleDict(
             {
                 name: PartFSQAutoencoder(
                     PART_DIMS[name],
                     self.config.levels_for(name),
                     stride=self.config.stride,
-                    hidden_dim=self.config.hidden_dim,
+                    hidden_dim=part_hidden[name],
                 )
                 for name in PART_NAMES
             }
         )
-        # Prebuild per-feature loss weights (2x on fingertips & face eyebrows/lips to prevent averaging)
         self._loss_weights = self._build_loss_weights()
 
     def _build_loss_weights(self) -> dict[str, torch.Tensor]:
         weights: dict[str, torch.Tensor] = {}
-        weights["body"] = torch.ones(26, dtype=torch.float32)
+        # Within torso (9 pts: 0..4 head, 5..6 shoulders, 7..8 hips): prioritize head motion (2.5x) over hip crop y (0.5x)
+        tw = torch.ones((9, 2), dtype=torch.float32)
+        tw[:5] = 2.5
+        tw[7:] = 0.5
+        weights["torso"] = tw.reshape(18)
+
+        # Within larm / rarm: [elbow_x, elbow_y, wrist_x, wrist_y] -> 3x priority on wrist!
+        weights["larm"] = torch.tensor([1.0, 1.0, 3.0, 3.0], dtype=torch.float32)
+        weights["rarm"] = torch.tensor([1.0, 1.0, 3.0, 3.0], dtype=torch.float32)
 
         hw = torch.ones((20, 2), dtype=torch.float32)
         for ti in _HAND_TIP_INDICES:
@@ -296,11 +379,13 @@ class FactoredASLTokenizer(nn.Module):
 
         fw = torch.ones((68, 2), dtype=torch.float32)
         for fi in _FACE_NMM_INDICES:
-            fw[fi] = 2.0
+            fw[fi] = 2.5
         weights["face"] = fw.reshape(136)
         return weights
 
-    def forward(self, xy: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    def forward(
+        self, xy: torch.Tensor
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         """Run full round-trip on [B, T, 123, 2]. Returns (recon_xy, target_parts, recon_parts, indices_dict)."""
         target_parts = split_canonical_parts(xy)
         recon_parts: dict[str, torch.Tensor] = {}
@@ -311,7 +396,14 @@ class FactoredASLTokenizer(nn.Module):
         return recon_xy, target_parts, recon_parts, indices
 
     def fit_norm_stats(self, clips_xy: list[np.ndarray]) -> None:
-        """Compute per-part channel mean/std on training clips so every part (including face NMMs) has unit scale."""
+        """Fit per-part normalization buffers without distorting spatial joint geometry.
+
+        - ``torso``, ``larm``, ``rarm``, ``lhand``, ``rhand``: subtract per-channel mean, divide by a
+          SINGLE scalar RMS std for that part so high-motion wrists/fingertips keep their natural
+          spatial importance and static joints are never inflated.
+        - ``face``: per-channel std (with robust floor) so low-amplitude brow/lid/mouth NMMs do not
+          collapse behind jaw contour variance.
+        """
         buckets: dict[str, list[np.ndarray]] = {name: [] for name in PART_NAMES}
         for xy in clips_xy:
             t = torch.from_numpy(np.asarray(xy, dtype=np.float32))
@@ -321,10 +413,13 @@ class FactoredASLTokenizer(nn.Module):
         for name in PART_NAMES:
             cat = np.concatenate(buckets[name], axis=0)  # [TotalFrames, D]
             mean = torch.from_numpy(cat.mean(axis=0).astype(np.float32))
-            # Use a robust floor (at least 10% of part median std) so near-constant dims don't explode
             raw_std = cat.std(axis=0).astype(np.float32)
-            floor = max(float(np.median(raw_std)) * 0.15, 1e-3)
-            std = torch.from_numpy(np.maximum(raw_std, floor))
+            if name == "face":
+                floor = max(float(np.median(raw_std)) * 0.15, 1e-3)
+                std = torch.from_numpy(np.maximum(raw_std, floor))
+            else:
+                rms_std = max(float(np.sqrt(np.mean(raw_std**2))), 1e-3)
+                std = torch.full_like(mean, rms_std)
             self.parts[name].set_norm_stats(mean, std)
 
     @staticmethod
@@ -358,12 +453,19 @@ class FactoredASLTokenizer(nn.Module):
         recon_parts: dict[str, torch.Tensor],
         mask: torch.Tensor | None = None,
         *,
-        vel_weight: float = 0.5,
-        nmm_weight: float = 1.5,
+        vel_weight: float = 0.75,
+        nmm_weight: float = 2.0,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Standardized weighted L1 position + L1 velocity + explicit facial NMM loss."""
-        part_mult = {"body": 1.0, "lhand": 1.5, "rhand": 1.5, "face": 1.2}
-        total = torch.tensor(0.0, device=target_parts["body"].device)
+        """Weighted L1 position + L1 velocity + brow-prioritized facial NMM loss."""
+        part_mult = {
+            "torso": 0.9,
+            "larm": 2.0,
+            "rarm": 2.0,
+            "lhand": 1.5,
+            "rhand": 1.5,
+            "face": 1.2,
+        }
+        total = torch.tensor(0.0, device=target_parts["torso"].device)
         logs: dict[str, float] = {}
 
         for name in PART_NAMES:
@@ -394,13 +496,14 @@ class FactoredASLTokenizer(nn.Module):
             logs[f"{name}_l1"] = float(pos_loss.detach().cpu())
             logs[f"{name}_vel"] = float(vel_loss.detach().cpu())
 
-        # Direct facial NMM supervision (eyebrow raise/furrow, mouth aperture, head yaw/roll)
+        # Direct facial NMM supervision: 3x on brow_raise & brow_furrow (lowest-amplitude ASL question cues)
         nmm_tgt = self._extract_facial_nmm_torch(target_parts["face"])
         nmm_rec = self._extract_facial_nmm_torch(recon_parts["face"])
-        nmm_err = (nmm_rec - nmm_tgt).abs()
+        nmm_w = torch.tensor([3.0, 2.5, 1.0, 1.5, 1.0], device=nmm_tgt.device, dtype=torch.float32)
+        nmm_err = (nmm_rec - nmm_tgt).abs() * nmm_w
         if mask is not None:
             m = mask.unsqueeze(-1).float()
-            nmm_loss = (nmm_err * m).sum() / (m.sum() * nmm_tgt.shape[-1]).clamp_min(1.0)
+            nmm_loss = (nmm_err * m).sum() / (m.sum() * nmm_w.sum()).clamp_min(1.0)
         else:
             nmm_loss = nmm_err.mean()
         total = total + nmm_weight * nmm_loss
@@ -433,32 +536,47 @@ class FactoredASLTokenizer(nn.Module):
         return xy
 
     def codes_to_text(self, codes: dict[str, np.ndarray]) -> str:
-        """Serialize factored discrete codes to plain ASCII ``<motion> B000 L000 R000 F000 | ... </motion>``."""
-        t_steps = len(codes["body"])
+        """Serialize 6-part discrete codes to compact Tekken-aligned ASCII (11 tokens/step = 55 tok/s @ 5Hz).
+
+        Format: ``<motion> <T><LA><RA><LH><RH><F> ... </motion>``
+        where ``<T>`` is 1 letter (0..51) and each of ``<LA>,<RA>,<LH>,<RH>,<F>`` is ``<digit><letter>`` (0..519).
+        """
+        t_steps = len(codes["torso"])
         chunks = [
-            f"B{int(codes['body'][t]):03d} L{int(codes['lhand'][t]):03d} "
-            f"R{int(codes['rhand'][t]):03d} F{int(codes['face'][t]):03d}"
+            _LETTERS[int(codes["torso"][t])]
+            + _encode_dl(int(codes["larm"][t]))
+            + _encode_dl(int(codes["rarm"][t]))
+            + _encode_dl(int(codes["lhand"][t]))
+            + _encode_dl(int(codes["rhand"][t]))
+            + _encode_dl(int(codes["face"][t]))
             for t in range(t_steps)
         ]
-        return "<motion> " + " | ".join(chunks) + " </motion>"
+        return "<motion> " + " ".join(chunks) + " </motion>"
 
     def text_to_codes(self, text: str) -> tuple[dict[str, np.ndarray], dict[str, float]]:
-        """Parse plain ASCII motion string back to per-part code arrays + deterministic syntax stats."""
+        """Parse compact Tekken-aligned motion string back to per-part code arrays + deterministic syntax stats."""
         m = _MOTION_TAG_RE.search(text or "")
         has_tags = m is not None
         inner = m.group(1) if m else (text or "")
-        raw_segments = [seg.strip() for seg in inner.split("|") if seg.strip()]
+        raw_segments = [seg.strip() for seg in inner.split() if seg.strip()]
 
         parsed: dict[str, list[int]] = {name: [] for name in PART_NAMES}
         valid_tuples = 0
         in_range_tuples = 0
         for seg in raw_segments:
-            tm = _TUPLE_RE.search(seg)
+            tm = _STEP_TOKEN_RE.match(seg)
             if tm is None:
                 continue
             valid_tuples += 1
-            vals = [int(tm.group(i)) for i in range(1, 5)]
-            ok_range = all(0 <= vals[i] < self.config.codebook_size(PART_NAMES[i]) for i in range(4))
+            vals = [
+                _LETTER_TO_INT[tm.group(1)],
+                _decode_dl(tm.group(2), tm.group(3)),
+                _decode_dl(tm.group(4), tm.group(5)),
+                _decode_dl(tm.group(6), tm.group(7)),
+                _decode_dl(tm.group(8), tm.group(9)),
+                _decode_dl(tm.group(10), tm.group(11)),
+            ]
+            ok_range = all(0 <= vals[i] < self.config.codebook_size(PART_NAMES[i]) for i in range(len(PART_NAMES)))
             if ok_range:
                 in_range_tuples += 1
             for i, name in enumerate(PART_NAMES):
@@ -476,28 +594,56 @@ class FactoredASLTokenizer(nn.Module):
         return codes, stats
 
 
-def evaluate_roundtrip_metrics(
-    real_clips: list[np.ndarray],
-    recon_clips: list[np.ndarray],
-    code_records: list[dict[str, np.ndarray]],
-    config: FSQConfig,
-) -> dict[str, float]:
-    """Ceiling Test B metrics: per-part MPJPE (local hands!), palm-facing accuracy, NMM corr, codebook usage."""
-    body_errs, lhand_loc_errs, rhand_loc_errs, face_loc_errs = [], [], [], []
+def _pose_pair_metrics(real_clips: list[np.ndarray], recon_clips: list[np.ndarray]) -> dict[str, float]:
+    """Core pose accuracy, wrist kinematics, and head-motion diagnostics (identical for FSQ and baselines)."""
+    torso_errs, head_errs, body_errs = [], [], []
+    lwrist_errs, rwrist_errs = [], []
+    lelbow_errs, relbow_errs = [], []
+    lhand_loc_errs, rhand_loc_errs, face_loc_errs = [], [], []
+    lw_path_real = lw_path_rec = rw_path_real = rw_path_rec = 0.0
+    head_path_real = head_path_rec = 0.0
+    hs_real_sum = hs_rec_sum = 0.0
+    wrist_corrs: list[float] = []
+    head_corrs: list[float] = []
     palm_matches: list[float] = []
     brow_corrs: list[float] = []
     yaw_corrs: list[float] = []
-    used_codes: dict[str, set[int]] = {name: set() for name in PART_NAMES}
+    roll_corrs: list[float] = []
 
-    for real, rec, codes in zip(real_clips, recon_clips, code_records, strict=True):
+    torso_idx = list(TORSO_BODY_INDICES)
+    head_idx = list(HEAD_BODY_INDICES)
+
+    for real, rec in zip(real_clips, recon_clips, strict=True):
         t_len = min(len(real), len(rec))
         r = real[:t_len]
         p = rec[:t_len]
 
-        # Body MPJPE
         body_errs.append(float(np.linalg.norm(p[:, SLICE_BODY] - r[:, SLICE_BODY], axis=-1).mean()))
+        torso_errs.append(float(np.linalg.norm(p[:, torso_idx] - r[:, torso_idx], axis=-1).mean()))
+        head_errs.append(float(np.linalg.norm(p[:, head_idx] - r[:, head_idx], axis=-1).mean()))
+        lelbow_errs.append(float(np.linalg.norm(p[:, IDX_LELBOW] - r[:, IDX_LELBOW], axis=-1).mean()))
+        relbow_errs.append(float(np.linalg.norm(p[:, IDX_RELBOW] - r[:, IDX_RELBOW], axis=-1).mean()))
+        lwrist_errs.append(float(np.linalg.norm(p[:, IDX_LWRIST] - r[:, IDX_LWRIST], axis=-1).mean()))
+        rwrist_errs.append(float(np.linalg.norm(p[:, IDX_RWRIST] - r[:, IDX_RWRIST], axis=-1).mean()))
 
-        # Wrist-centered local handshape MPJPE (prevents arm trajectory from hiding blurry fingers)
+        if t_len >= 2:
+            lw_path_real += float(np.linalg.norm(np.diff(r[:, IDX_LWRIST], axis=0), axis=-1).sum())
+            lw_path_rec += float(np.linalg.norm(np.diff(p[:, IDX_LWRIST], axis=0), axis=-1).sum())
+            rw_path_real += float(np.linalg.norm(np.diff(r[:, IDX_RWRIST], axis=0), axis=-1).sum())
+            rw_path_rec += float(np.linalg.norm(np.diff(p[:, IDX_RWRIST], axis=0), axis=-1).sum())
+            head_path_real += float(np.linalg.norm(np.diff(r[:, IDX_NOSE], axis=0), axis=-1).sum())
+            head_path_rec += float(np.linalg.norm(np.diff(p[:, IDX_NOSE], axis=0), axis=-1).sum())
+
+        for w_idx in (IDX_LWRIST, IDX_RWRIST):
+            for axis in (0, 1):
+                if np.std(r[:, w_idx, axis]) > 1e-3 and np.std(p[:, w_idx, axis]) > 1e-3:
+                    wrist_corrs.append(float(np.corrcoef(r[:, w_idx, axis], p[:, w_idx, axis])[0, 1]))
+
+        for axis in (0, 1):
+            if np.std(r[:, IDX_NOSE, axis]) > 1e-3 and np.std(p[:, IDX_NOSE, axis]) > 1e-3:
+                head_corrs.append(float(np.corrcoef(r[:, IDX_NOSE, axis], p[:, IDX_NOSE, axis])[0, 1]))
+
+        # Wrist-centered local handshape MPJPE
         r_lh = r[:, SLICE_LHAND][:, 1:] - r[:, SLICE_LHAND][:, 0:1]
         p_lh = p[:, SLICE_LHAND][:, 1:] - p[:, SLICE_LHAND][:, 0:1]
         lhand_loc_errs.append(float(np.linalg.norm(p_lh - r_lh, axis=-1).mean()))
@@ -516,25 +662,239 @@ def evaluate_roundtrip_metrics(
         pf_rec = compute_palm_facing(p[:, SLICE_LHAND], p[:, SLICE_RHAND])
         palm_matches.append(float(((pf_real >= 0) == (pf_rec >= 0)).mean()))
 
-        # Facial NMM correlation (brow_raise & head_yaw)
+        # Facial NMM & head pose correlations (brow_raise, head_yaw, head_roll) + headshake energy
         nmm_r = extract_facial_nmm(r[:, SLICE_FACE])
         nmm_p = extract_facial_nmm(p[:, SLICE_FACE])
-        for key, bucket in (("brow_raise", brow_corrs), ("head_yaw", yaw_corrs)):
+        for key, bucket in (("brow_raise", brow_corrs), ("head_yaw", yaw_corrs), ("head_roll", roll_corrs)):
             if np.std(nmm_r[key]) > 1e-4 and np.std(nmm_p[key]) > 1e-4:
                 bucket.append(float(np.corrcoef(nmm_r[key], nmm_p[key])[0, 1]))
+        hs_r = _headshake_score(nmm_r["head_yaw"])
+        if hs_r >= 0.15:
+            hs_real_sum += hs_r
+            hs_rec_sum += _headshake_score(nmm_p["head_yaw"])
 
-        for name in PART_NAMES:
-            used_codes[name].update(int(x) for x in codes[name])
-
-    metrics = {
+    lw_err = float(np.mean(lwrist_errs))
+    rw_err = float(np.mean(rwrist_errs))
+    lw_pr = float(lw_path_rec / max(lw_path_real, 1e-6))
+    rw_pr = float(rw_path_rec / max(rw_path_real, 1e-6))
+    head_pr = float(head_path_rec / max(head_path_real, 1e-6))
+    hs_ratio = float(hs_rec_sum / hs_real_sum) if hs_real_sum > 1e-6 else 0.0
+    return {
         "body_mpjpe": float(np.mean(body_errs)),
+        "torso_mpjpe": float(np.mean(torso_errs)),
+        "head_mpjpe": float(np.mean(head_errs)),
+        "head_path_ratio": head_pr,
+        "head_traj_corr": float(np.mean(head_corrs)) if head_corrs else 0.0,
+        "lelbow_mpjpe": float(np.mean(lelbow_errs)),
+        "relbow_mpjpe": float(np.mean(relbow_errs)),
+        "lwrist_mpjpe": lw_err,
+        "rwrist_mpjpe": rw_err,
+        "wrist_mpjpe": 0.5 * (lw_err + rw_err),
+        "lwrist_path_ratio": lw_pr,
+        "rwrist_path_ratio": rw_pr,
+        "wrist_path_ratio": 0.5 * (lw_pr + rw_pr),
+        "wrist_traj_corr": float(np.mean(wrist_corrs)) if wrist_corrs else 0.0,
         "lhand_local_mpjpe": float(np.mean(lhand_loc_errs)),
         "rhand_local_mpjpe": float(np.mean(rhand_loc_errs)),
         "face_local_mpjpe": float(np.mean(face_loc_errs)),
         "palm_facing_acc": float(np.mean(palm_matches)),
-        "nmm_brow_raise_corr": float(np.mean(brow_corrs)) if brow_corrs else 0.0,
         "nmm_head_yaw_corr": float(np.mean(yaw_corrs)) if yaw_corrs else 0.0,
+        "nmm_head_roll_corr": float(np.mean(roll_corrs)) if roll_corrs else 0.0,
+        "nmm_brow_raise_corr": float(np.mean(brow_corrs)) if brow_corrs else 0.0,
+        "headshake_energy_ratio": hs_ratio,
     }
+
+
+def evaluate_roundtrip_metrics(
+    real_clips: list[np.ndarray],
+    recon_clips: list[np.ndarray],
+    code_records: list[dict[str, np.ndarray]],
+    config: FSQConfig,
+) -> dict[str, float]:
+    """Ceiling Test B metrics: explicit wrist trajectory + per-part MPJPE + palm + NMM + codebook usage."""
+    metrics = _pose_pair_metrics(real_clips, recon_clips)
+    used_codes: dict[str, set[int]] = {name: set() for name in PART_NAMES}
+    for codes in code_records:
+        for name in PART_NAMES:
+            used_codes[name].update(int(x) for x in codes[name])
     for name in PART_NAMES:
         metrics[f"{name}_codebook_util"] = float(len(used_codes[name]) / config.codebook_size(name))
     return metrics
+
+
+def _subsample_interp(clip: np.ndarray, stride: int) -> np.ndarray:
+    t_len = len(clip)
+    idx = np.arange(0, t_len, stride)
+    if idx[-1] != t_len - 1:
+        idx = np.append(idx, t_len - 1)
+    t_grid = np.arange(t_len, dtype=np.float32)
+    out = np.empty_like(clip, dtype=np.float32)
+    for j in range(clip.shape[1]):
+        for d in range(2):
+            out[:, j, d] = np.interp(t_grid, idx, clip[idx, j, d])
+    return out
+
+
+def compute_trivial_baselines(real_clips: list[np.ndarray], *, stride: int = 3) -> dict[str, Any]:
+    """Compute reference baselines so Ceiling Test B metrics can actually fail if the tokenizer degenerates."""
+    per_clip_static = [np.repeat(c.mean(axis=0, keepdims=True), len(c), axis=0) for c in real_clips]
+    global_mean = np.concatenate(real_clips, axis=0).mean(axis=0, keepdims=True)
+    global_static = [np.repeat(global_mean, len(c), axis=0) for c in real_clips]
+    stride_interp = [_subsample_interp(c, stride) for c in real_clips]
+
+    all_pf = np.concatenate([compute_palm_facing(c[:, SLICE_LHAND], c[:, SLICE_RHAND]).ravel() for c in real_clips])
+    majority_palm = float(max((all_pf >= 0).mean(), (all_pf < 0).mean()))
+
+    return {
+        "per_clip_static": _pose_pair_metrics(real_clips, per_clip_static),
+        "global_static": _pose_pair_metrics(real_clips, global_static),
+        "keep_every_3rd_frame": _pose_pair_metrics(real_clips, stride_interp),
+        "stride_interp_oracle": _pose_pair_metrics(real_clips, stride_interp),
+        "majority_palm_acc": majority_palm,
+    }
+
+
+def check_ceiling_b_gates(metrics: dict[str, float], baselines: dict[str, Any]) -> dict[str, Any]:
+    """Frozen pre-registered Gate-0 Ceiling Test B pass/fail criteria relative to trivial baselines."""
+    static_wrist = float(baselines["per_clip_static"]["wrist_mpjpe"])
+    static_head = float(baselines["per_clip_static"]["head_mpjpe"])
+    maj_palm = float(baselines["majority_palm_acc"])
+    hand_avg = 0.5 * (metrics["lhand_local_mpjpe"] + metrics["rhand_local_mpjpe"])
+    min_util = min(metrics[f"{name}_codebook_util"] for name in PART_NAMES)
+
+    wrist_thresh = min(0.065, 0.35 * static_wrist)
+    head_thresh = min(0.030, 0.65 * static_head)
+    palm_thresh = max(0.92, maj_palm + 0.12)
+
+    checks = {
+        "wrist_mpjpe": {
+            "value": round(float(metrics["wrist_mpjpe"]), 5),
+            "rule": f"<= {wrist_thresh:.4f} (min(0.065, 35% of static {static_wrist:.4f}))",
+            "pass": bool(metrics["wrist_mpjpe"] <= wrist_thresh),
+        },
+        "wrist_path_ratio": {
+            "value": round(float(metrics["wrist_path_ratio"]), 5),
+            "rule": "in [0.85, 1.15]",
+            "pass": bool(0.85 <= metrics["wrist_path_ratio"] <= 1.15),
+        },
+        "wrist_traj_corr": {
+            "value": round(float(metrics["wrist_traj_corr"]), 5),
+            "rule": ">= 0.90",
+            "pass": bool(metrics["wrist_traj_corr"] >= 0.90),
+        },
+        "head_mpjpe": {
+            "value": round(float(metrics["head_mpjpe"]), 5),
+            "rule": f"<= {head_thresh:.4f} (min(0.030, 65% of static {static_head:.4f}))",
+            "pass": bool(metrics["head_mpjpe"] <= head_thresh),
+        },
+        "head_path_ratio": {
+            "value": round(float(metrics["head_path_ratio"]), 5),
+            "rule": "in [0.75, 1.25]",
+            "pass": bool(0.75 <= metrics["head_path_ratio"] <= 1.25),
+        },
+        "head_traj_corr": {
+            "value": round(float(metrics["head_traj_corr"]), 5),
+            "rule": ">= 0.80",
+            "pass": bool(metrics["head_traj_corr"] >= 0.80),
+        },
+        "hand_local_mpjpe": {
+            "value": round(float(hand_avg), 5),
+            "rule": "<= 0.0450",
+            "pass": bool(hand_avg <= 0.045),
+        },
+        "palm_facing_acc": {
+            "value": round(float(metrics["palm_facing_acc"]), 5),
+            "rule": f">= {palm_thresh:.3f} (max(0.92, maj {maj_palm:.3f} + 0.12))",
+            "pass": bool(metrics["palm_facing_acc"] >= palm_thresh),
+        },
+        "face_local_mpjpe": {
+            "value": round(float(metrics["face_local_mpjpe"]), 5),
+            "rule": "<= 0.0120",
+            "pass": bool(metrics["face_local_mpjpe"] <= 0.012),
+        },
+        "nmm_head_yaw_corr": {
+            "value": round(float(metrics["nmm_head_yaw_corr"]), 5),
+            "rule": ">= 0.85",
+            "pass": bool(metrics["nmm_head_yaw_corr"] >= 0.85),
+        },
+        "nmm_head_roll_corr": {
+            "value": round(float(metrics["nmm_head_roll_corr"]), 5),
+            "rule": ">= 0.80",
+            "pass": bool(metrics["nmm_head_roll_corr"] >= 0.80),
+        },
+        "nmm_brow_raise_corr": {
+            "value": round(float(metrics["nmm_brow_raise_corr"]), 5),
+            "rule": ">= 0.65",
+            "pass": bool(metrics["nmm_brow_raise_corr"] >= 0.65),
+        },
+        "min_codebook_util": {
+            "value": round(float(min_util), 5),
+            "rule": ">= 0.70",
+            "pass": bool(min_util >= 0.70),
+        },
+    }
+    return {
+        "threshold_schema_version": "ceiling_b_v3_frozen",
+        "all_numeric_gates_passed": all(c["pass"] for c in checks.values()),
+        "passed_count": sum(1 for c in checks.values() if c["pass"]),
+        "total_gates": len(checks),
+        "human_visual_check_status": "PENDING (must inspect ceiling_b_real.json vs ceiling_b_fsq.json in viewer/index.html)",
+        "checks": checks,
+    }
+
+
+GATE_TABLE_METRICS = (
+    "lwrist_mpjpe",
+    "rwrist_mpjpe",
+    "wrist_mpjpe",
+    "wrist_path_ratio",
+    "wrist_traj_corr",
+    "head_mpjpe",
+    "head_path_ratio",
+    "head_traj_corr",
+    "torso_mpjpe",
+    "body_mpjpe",
+    "lhand_local_mpjpe",
+    "rhand_local_mpjpe",
+    "face_local_mpjpe",
+    "palm_facing_acc",
+    "nmm_head_yaw_corr",
+    "nmm_head_roll_corr",
+    "nmm_brow_raise_corr",
+    "headshake_energy_ratio",
+)
+
+
+def build_gate_table_payload(
+    *,
+    metrics: dict[str, float],
+    baselines: dict[str, Any],
+    gates: dict[str, Any],
+    run_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Build the canonical ``ceiling_b_gate_table.json`` payload used to judge Ceiling Test B."""
+    st = baselines["per_clip_static"]
+    gl = baselines["global_static"]
+    k3 = baselines.get("keep_every_3rd_frame", baselines["stride_interp_oracle"])
+    maj_palm = float(baselines["majority_palm_acc"])
+
+    rows: list[dict[str, Any]] = []
+    for key in GATE_TABLE_METRICS:
+        row: dict[str, Any] = {
+            "metric": key,
+            "fsq": round(float(metrics[key]), 5),
+            "per_clip_static": round(float(st[key]), 5),
+            "global_static": round(float(gl[key]), 5),
+            "keep_every_3rd_frame": round(float(k3[key]), 5),
+        }
+        if key == "palm_facing_acc":
+            row["majority_class"] = round(maj_palm, 5)
+        rows.append(row)
+
+    return {
+        "schema": "asl_puppet.ceiling_b_gate_table.v1",
+        "run_meta": run_meta,
+        "comparison_table": rows,
+        "codebook_utilization": {name: round(float(metrics[f"{name}_codebook_util"]), 5) for name in PART_NAMES},
+        "gates": gates,
+    }

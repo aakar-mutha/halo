@@ -187,6 +187,12 @@ def test_discover_clips_from_zip_and_nmm_filter(tmp_path: Path):
         video_dir=None, zip_path=zpath, dataset="how2sign", split="val", csv_path=csv_path, max_clips=None
     )
     assert [c.clip_id for c in all_clips] == ["clip_a", "clip_b", "clip_c"]
+    assert all_clips[0].video_id == "v1" and all_clips[0].signer_id == ""
+
+    sharded = discover_clips(
+        video_dir=None, zip_path=zpath, dataset="how2sign", split="val", csv_path=csv_path, max_clips=None, clip_start=1, clip_end=3
+    )
+    assert [c.clip_id for c in sharded] == ["clip_b", "clip_c"]
 
     nmm_clips = discover_clips(
         video_dir=None,

@@ -318,10 +318,13 @@ def canonicalize_wholebody_clip(
     """
     xy, conf = extract_wholebody_parts(keypoints_133, scores_133)
 
-    # Raw validity diagnostics before interpolation
+    # Raw validity diagnostics before interpolation (include p10 raw conf so SimCC quality isn't saturated at 1.0)
     raw_lhand_valid = float(((conf[:, SLICE_LHAND] >= conf_thresh).mean(axis=1) >= 0.5).mean())
     raw_rhand_valid = float(((conf[:, SLICE_RHAND] >= conf_thresh).mean(axis=1) >= 0.5).mean())
     raw_face_valid = float(((conf[:, SLICE_FACE] >= conf_thresh).mean(axis=1) >= 0.5).mean())
+    raw_lhand_conf_p10 = float(np.percentile(conf[:, SLICE_LHAND], 10))
+    raw_rhand_conf_p10 = float(np.percentile(conf[:, SLICE_RHAND], 10))
+    raw_face_conf_p10 = float(np.percentile(conf[:, SLICE_FACE], 10))
 
     xy, conf = interpolate_low_confidence(xy, conf, conf_thresh=conf_thresh, max_gap=max_gap)
 
@@ -374,6 +377,9 @@ def canonicalize_wholebody_clip(
         "raw_lhand_valid_frac": raw_lhand_valid,
         "raw_rhand_valid_frac": raw_rhand_valid,
         "raw_face_valid_frac": raw_face_valid,
+        "raw_lhand_conf_p10": raw_lhand_conf_p10,
+        "raw_rhand_conf_p10": raw_rhand_conf_p10,
+        "raw_face_conf_p10": raw_face_conf_p10,
         "brow_raise_delta_p95": float(np.percentile(nmm["brow_raise"] - brow_base, 95)),
         "brow_furrow_delta_p95": float(np.percentile(nmm["brow_furrow"] - furrow_base, 95)),
         "headshake_score": _headshake_score(nmm["head_yaw"]),

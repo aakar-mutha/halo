@@ -13,6 +13,7 @@ import numpy as np
 
 from asl_puppet.data.pose_schema import (
     IDX_LWRIST,
+    IDX_NOSE,
     IDX_RWRIST,
     SLICE_BODY,
     SLICE_FACE,
@@ -21,6 +22,9 @@ from asl_puppet.data.pose_schema import (
     compute_palm_facing,
     extract_facial_nmm,
 )
+
+_TORSO_INDICES = (0, 1, 2, 3, 4, 5, 6, 11, 12)
+_HEAD_INDICES = (0, 1, 2, 3, 4)
 
 
 def banded_dtw_path(seq_a: np.ndarray, seq_b: np.ndarray, *, band_ratio: float = 0.25) -> list[tuple[int, int]]:
@@ -109,6 +113,13 @@ def compute_clip_pose_metrics(
     if len(pred_xy) < 2 or len(ref_xy) < 2:
         return {
             "body_dtw_mpjpe": 2.0,
+            "torso_dtw_mpjpe": 2.0,
+            "head_dtw_mpjpe": 2.0,
+            "head_path_ratio": 0.0,
+            "lwrist_dtw_mpjpe": 2.0,
+            "rwrist_dtw_mpjpe": 2.0,
+            "wrist_dtw_mpjpe": 2.0,
+            "wrist_path_ratio": 0.0,
             "lhand_local_dtw_mpjpe": 1.0,
             "rhand_local_dtw_mpjpe": 1.0,
             "face_local_dtw_mpjpe": 1.0,
@@ -122,12 +133,13 @@ def compute_clip_pose_metrics(
             "nmm_match": 0.0,
         }
 
-    # Align on body + hand wrists + fingertips so timing warps reflect actual sign boundaries
+    # Align on wrists (3x weighted) + elbows + fingertips so timing warps reflect actual sign paths
     def _align_feat(xy: np.ndarray) -> np.ndarray:
+        wrists = (xy[:, [IDX_LWRIST, IDX_RWRIST], :] * 3.0).reshape(len(xy), -1)
         b = xy[:, SLICE_BODY, :].reshape(len(xy), -1)
         lh = (xy[:, SLICE_LHAND][:, [4, 8, 12, 16, 20]] - xy[:, SLICE_LHAND][:, 0:1]).reshape(len(xy), -1)
         rh = (xy[:, SLICE_RHAND][:, [4, 8, 12, 16, 20]] - xy[:, SLICE_RHAND][:, 0:1]).reshape(len(xy), -1)
-        return np.concatenate([b, lh, rh], axis=-1)
+        return np.concatenate([wrists, b, lh, rh], axis=-1)
 
     path = banded_dtw_path(_align_feat(pred_xy), _align_feat(ref_xy))
     pi = np.array([p for p, _ in path], dtype=np.int64)
@@ -137,6 +149,25 @@ def compute_clip_pose_metrics(
     r_al = ref_xy[ri]
 
     body_err = float(np.linalg.norm(p_al[:, SLICE_BODY] - r_al[:, SLICE_BODY], axis=-1).mean())
+    torso_err = float(np.linalg.norm(p_al[:, _TORSO_INDICES] - r_al[:, _TORSO_INDICES], axis=-1).mean())
+    head_err = float(np.linalg.norm(p_al[:, _HEAD_INDICES] - r_al[:, _HEAD_INDICES], axis=-1).mean())
+    lwrist_err = float(np.linalg.norm(p_al[:, IDX_LWRIST] - r_al[:, IDX_LWRIST], axis=-1).mean())
+    rwrist_err = float(np.linalg.norm(p_al[:, IDX_RWRIST] - r_al[:, IDX_RWRIST], axis=-1).mean())
+    wrist_err = 0.5 * (lwrist_err + rwrist_err)
+
+    pred_h_path = float(np.linalg.norm(np.diff(pred_xy[:, IDX_NOSE], axis=0), axis=-1).sum())
+    ref_h_path = float(np.linalg.norm(np.diff(ref_xy[:, IDX_NOSE], axis=0), axis=-1).sum())
+    head_path_ratio = float(pred_h_path / max(ref_h_path, 1e-4))
+
+    pred_w_path = float(
+        np.linalg.norm(np.diff(pred_xy[:, IDX_LWRIST], axis=0), axis=-1).sum()
+        + np.linalg.norm(np.diff(pred_xy[:, IDX_RWRIST], axis=0), axis=-1).sum()
+    )
+    ref_w_path = float(
+        np.linalg.norm(np.diff(ref_xy[:, IDX_LWRIST], axis=0), axis=-1).sum()
+        + np.linalg.norm(np.diff(ref_xy[:, IDX_RWRIST], axis=0), axis=-1).sum()
+    )
+    wrist_path_ratio = float(pred_w_path / max(ref_w_path, 1e-4))
 
     p_lh = p_al[:, SLICE_LHAND][:, 1:] - p_al[:, SLICE_LHAND][:, 0:1]
     r_lh = r_al[:, SLICE_LHAND][:, 1:] - r_al[:, SLICE_LHAND][:, 0:1]
@@ -174,6 +205,13 @@ def compute_clip_pose_metrics(
 
     return {
         "body_dtw_mpjpe": body_err,
+        "torso_dtw_mpjpe": torso_err,
+        "head_dtw_mpjpe": head_err,
+        "head_path_ratio": head_path_ratio,
+        "lwrist_dtw_mpjpe": lwrist_err,
+        "rwrist_dtw_mpjpe": rwrist_err,
+        "wrist_dtw_mpjpe": wrist_err,
+        "wrist_path_ratio": wrist_path_ratio,
         "lhand_local_dtw_mpjpe": lhand_err,
         "rhand_local_dtw_mpjpe": rhand_err,
         "face_local_dtw_mpjpe": face_err,

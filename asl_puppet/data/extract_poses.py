@@ -42,7 +42,8 @@ class ClipSpec:
     split: str
     english: str = ""
     gloss: str = ""
-    signer_id: str = ""
+    video_id: str = ""   # recording session (How2Sign VIDEO_ID)
+    signer_id: str = ""  # true signer ID when provided (ASL Citizen Participant ID; empty for How2Sign)
     asl_lex_code: str = ""
 
 
@@ -73,7 +74,7 @@ def load_how2sign_metadata(csv_path: Path) -> dict[str, dict[str, str]]:
                 continue
             meta[name] = {
                 "english": (row.get("SENTENCE") or row.get("sentence") or "").strip(),
-                "signer_id": (row.get("VIDEO_ID") or "").strip(),
+                "video_id": (row.get("VIDEO_ID") or "").strip(),
             }
     return meta
 
@@ -104,6 +105,8 @@ def discover_clips(
     split: str,
     csv_path: Path | None,
     max_clips: int | None,
+    clip_start: int = 0,
+    clip_end: int | None = None,
     filter_nmm_slice: bool = False,
 ) -> list[ClipSpec]:
     """Discover clips from a directory or inside a zip archive without extracting the archive."""
@@ -152,11 +155,14 @@ def discover_clips(
                 split=split,
                 english=english,
                 gloss=info.get("gloss", ""),
+                video_id=info.get("video_id", ""),
                 signer_id=info.get("signer_id", ""),
                 asl_lex_code=info.get("asl_lex_code", ""),
             )
         )
 
+    if clip_start > 0 or clip_end is not None:
+        specs = specs[max(clip_start, 0) : clip_end]
     if max_clips is not None and max_clips > 0:
         specs = specs[:max_clips]
     return specs
@@ -320,6 +326,7 @@ def canonical_clip_to_parquet_row(spec: ClipSpec, clip: CanonicalClip) -> dict[s
         "split": spec.split,
         "english": spec.english,
         "gloss": spec.gloss,
+        "video_id": spec.video_id,
         "signer_id": spec.signer_id,
         "asl_lex_code": spec.asl_lex_code,
         "nmm_text_hint": infer_linguistic_nmm_hint(spec.english),
@@ -338,6 +345,9 @@ def canonical_clip_to_parquet_row(spec: ClipSpec, clip: CanonicalClip) -> dict[s
         "raw_lhand_valid_frac": float(clip.stats["raw_lhand_valid_frac"]),
         "raw_rhand_valid_frac": float(clip.stats["raw_rhand_valid_frac"]),
         "raw_face_valid_frac": float(clip.stats["raw_face_valid_frac"]),
+        "raw_lhand_conf_p10": float(clip.stats.get("raw_lhand_conf_p10", 0.0)),
+        "raw_rhand_conf_p10": float(clip.stats.get("raw_rhand_conf_p10", 0.0)),
+        "raw_face_conf_p10": float(clip.stats.get("raw_face_conf_p10", 0.0)),
         "brow_raise_delta_p95": float(clip.stats["brow_raise_delta_p95"]),
         "brow_furrow_delta_p95": float(clip.stats["brow_furrow_delta_p95"]),
         "headshake_score": float(clip.stats["headshake_score"]),
@@ -480,6 +490,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--target-fps", type=float, default=15.0)
     p.add_argument("--max-frames", type=int, default=300, help="Hard cap on extracted frames per clip (20s @ 15fps).")
     p.add_argument("--max-clips", type=int, default=None, help="Optional cap for Gate-0 sample runs (e.g. 100).")
+    p.add_argument("--clip-start", type=int, default=0, help="Start index (inclusive) for sharded extraction.")
+    p.add_argument("--clip-end", type=int, default=None, help="End index (exclusive) for sharded extraction.")
     p.add_argument("--filter-nmm-slice", action="store_true", help="Keep only question/negation sentences.")
     p.add_argument("--rtmlib-mode", choices=["lightweight", "balanced", "performance"], default="balanced")
     p.add_argument("--det-every", type=int, default=15, help="Run YOLOX person detector every N frames (15 = 1 Hz; ~2-3x speedup on fixed cameras).")
@@ -504,6 +516,8 @@ def main() -> None:
         split=args.split,
         csv_path=args.csv_path,
         max_clips=args.max_clips,
+        clip_start=args.clip_start,
+        clip_end=args.clip_end,
         filter_nmm_slice=args.filter_nmm_slice,
     )
     if not specs:

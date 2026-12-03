@@ -30,8 +30,11 @@ from asl_puppet.tokenizer.train_fsq import load_parquet_clips
 def canonical_to_kinematic_features(xy: torch.Tensor) -> torch.Tensor:
     """Convert [B, T, 123, 2] -> [B, T, 484] factored local positions + temporal velocities."""
     parts = split_canonical_parts(xy)
-    # Emphasize wrist-local hands and body location (26 + 40 + 40 + 136 = 242 dims)
-    pos = torch.cat([parts["body"], parts["lhand"], parts["rhand"], parts["face"]], dim=-1)
+    # 18 (torso) + 4 (larm) + 4 (rarm) + 40 (lhand) + 40 (rhand) + 136 (face) = 242 dims
+    pos = torch.cat(
+        [parts["torso"], parts["larm"], parts["rarm"], parts["lhand"], parts["rhand"], parts["face"]],
+        dim=-1,
+    )
     vel = torch.zeros_like(pos)
     if pos.shape[1] >= 2:
         vel[:, 1:] = pos[:, 1:] - pos[:, :-1]

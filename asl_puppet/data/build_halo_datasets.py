@@ -1,17 +1,22 @@
-"""Build Halo SFT and Offline GRPO datasets for English -> Gloss + NMM + Motion Codes.
+"""Build Halo SFT and Offline GRPO datasets for English -> Silver Gloss + NMM + Motion Codes.
 
-Enforces three competition invariants:
+Enforces competition and data-hygiene invariants:
   1. Fixed pinned ``ASL_SYSTEM_PROMPT`` (prevents Ministral-3 Hub template from injecting today's date).
   2. Strict normalized-English deduplication across train/val/test (passes Competition Step 3 Contamination check).
   3. Mixes ~20% general-capability text replay into Stage-1 SFT (passes Competition Step 4 General check).
-  4. Deterministic multi-term Offline GRPO reward combining syntax, per-part DTW (weighted on local
-     handshape), palm-facing accuracy, facial NMM match, and optional R-precision / ASL-Citizen spotting.
+  4. Never silently falls back to uppercased English when a gloss is missing (skips or fails loud).
+     Note: Nebius glosses are a text-side silver ASL grammar scaffold, not ground-truth transcription of
+     what the How2Sign interpreter signed.
+  5. Deterministic multi-term Offline GRPO reward scoring explicit wrist position + wrist path length
+     (not diluted across static torso points), wrist-local handshape, palm orientation, facial NMMs,
+     and independent semantic judges (R-Precision cosine / ASL-Citizen sign spotting).
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import re
 from pathlib import Path
@@ -27,10 +32,10 @@ from asl_puppet.tokenizer.train_fsq import load_parquet_clips
 # Pinned fixed system prompt — MUST match identically across SFT, Offline GRPO, eval, and D3 serving
 ASL_SYSTEM_PROMPT = (
     "You are an American Sign Language (ASL) translation and motion production assistant. "
-    "Given an English sentence, translate it into three structured blocks:\n"
-    "1. <gloss> ... </gloss> (uppercase ASL gloss in ASL topic-comment grammar)\n"
-    "2. <nmm> ... </nmm> (facial/head non-manual markers: neutral, yn-q:brow-raise, wh-q:brow-furrow, neg:headshake)\n"
-    "3. <motion> B### L### R### F### | ... </motion> (5 Hz factored pose codes for body, left hand, right hand, and face)."
+    "Given an English sentence, produce three structured blocks:\n"
+    "1. <gloss> ... </gloss> (uppercase silver ASL gloss in topic-comment grammar)\n"
+    "2. <nmm> ... </nmm> (facial/head non-manual markers: neutral, yn-q:brow-raise, wh-q:brow-furrow, neg:headshake, topic:brow-raise)\n"
+    "3. <motion> ... </motion> (5 Hz compact 6-part factored pose codes for torso, left/right arm, left/right hand, and face)."
 )
 
 _GLOSS_TAG_RE = re.compile(r"<gloss>(.*?)</gloss>", re.DOTALL | re.IGNORECASE)
@@ -80,12 +85,21 @@ def score_grpo_completion(
     fps: float = 15.0,
     r_precision_cosine: float | None = None,
     asl_citizen_spot_recall: float | None = None,
+    require_semantic_judge: bool = False,
 ) -> tuple[float, dict[str, float]]:
     """Deterministic multi-term reward in [0, 1] for Halo Offline GRPO (``scripts/training/grpo/offline.py``).
 
-    Heavily weights wrist-local handshape fidelity, palm orientation, and facial NMM consistency so
-    RL cannot reward-hack by producing smooth, averaged waving arms.
+    Explicitly separates wrist trajectory (location + movement path) from static torso points,
+    heavily weights wrist-local handshape, palm orientation, and facial NMMs, and blends in
+    independent semantic judges (R-Precision + ASL-Citizen spotting) so RL optimizes meaning,
+    not just single-interpreter mimicry.
     """
+    has_semantic = (r_precision_cosine is not None) or (asl_citizen_spot_recall is not None)
+    if require_semantic_judge and not has_semantic:
+        raise ValueError(
+            "require_semantic_judge=True, but neither r_precision_cosine nor asl_citizen_spot_recall was provided."
+        )
+
     parsed_meta = parse_structured_output(completion)
     codes, syn = tokenizer.text_to_codes(completion)
 
@@ -97,7 +111,14 @@ def score_grpo_completion(
         + syn["valid_tuple_frac"] * syn["in_range_frac"]
     )
     if syn["num_steps"] < 2:
-        return round(0.10 * fmt_score, 5), {"format_score": fmt_score, "pose_score": 0.0, "hand_score": 0.0, "nmm_score": 0.0}
+        return round(0.10 * fmt_score, 5), {
+            "format_score": fmt_score,
+            "wrist_score": 0.0,
+            "path_score": 0.0,
+            "hand_score": 0.0,
+            "nmm_score": 0.0,
+            "has_semantic_judge": float(has_semantic),
+        }
 
     pred_xy = tokenizer.decode_clip(codes)
     m = compute_clip_pose_metrics(pred_xy, ref_xy, fps=fps, nmm_hint=ref_nmm_hint)
@@ -106,53 +127,62 @@ def score_grpo_completion(
     dur_err = abs(math.log(max(m["duration_ratio"], 0.1)))
     dur_score = float(np.exp(-1.5 * dur_err))
 
-    # 2. Per-part DTW pose fidelity (handshape separated & up-weighted!)
-    body_score = float(np.exp(-3.5 * m["body_dtw_mpjpe"]))
+    # 2. Explicit wrist position + wrist path length (cannot hide behind static torso/head joints!)
+    wrist_score = float(np.exp(-3.5 * m["wrist_dtw_mpjpe"]))
+    path_err = abs(math.log(max(m["wrist_path_ratio"], 0.05)))
+    path_score = float(np.exp(-1.5 * path_err))
+
+    # 3. Local handshape, palm orientation, face & smoothness
     hand_err = 0.5 * (m["lhand_local_dtw_mpjpe"] + m["rhand_local_dtw_mpjpe"])
     hand_score = float(np.exp(-7.0 * hand_err))
     face_score = float(np.exp(-6.0 * m["face_local_dtw_mpjpe"]))
     palm_score = float(m["palm_facing_dtw_acc"])
 
-    # Penalize both extreme teleporting (jerk_ratio >> 2) and overly averaged mush (jerk_ratio << 0.35)
     jerk_log = abs(math.log(max(m["jerk_ratio"], 0.05)))
     smooth_score = float(np.exp(-0.75 * jerk_log))
 
-    # 3. Facial NMM consistency (tag + measured facial kinematics)
+    # 4. Facial NMM consistency
     nmm_score = float(m["nmm_match"])
 
-    # Combine deterministic terms
-    reward = (
-        0.12 * fmt_score * dur_score
-        + 0.18 * body_score
-        + 0.28 * hand_score
+    # Combine kinematic/fidelity terms (sums to 1.0)
+    kinematic_reward = (
+        0.10 * fmt_score * dur_score
+        + 0.18 * wrist_score
+        + 0.10 * path_score
+        + 0.26 * hand_score
         + 0.12 * palm_score
-        + 0.10 * face_score
-        + 0.10 * nmm_score
-        + 0.10 * smooth_score
+        + 0.08 * face_score
+        + 0.08 * nmm_score
+        + 0.08 * smooth_score
     )
 
-    # Blend in independent neural evaluators when provided (keeps range cleanly in [0, 1])
-    if r_precision_cosine is not None:
+    # Blend in independent semantic evaluators (up to 35% total weight when both are active)
+    reward = kinematic_reward
+    if r_precision_cosine is not None and asl_citizen_spot_recall is not None:
         r_norm = float(np.clip(0.5 * (r_precision_cosine + 1.0), 0.0, 1.0))
-        reward = 0.80 * reward + 0.20 * r_norm
-    if asl_citizen_spot_recall is not None:
-        reward = 0.85 * reward + 0.15 * float(np.clip(asl_citizen_spot_recall, 0.0, 1.0))
+        s_norm = float(np.clip(asl_citizen_spot_recall, 0.0, 1.0))
+        reward = 0.65 * kinematic_reward + 0.20 * r_norm + 0.15 * s_norm
+    elif r_precision_cosine is not None:
+        r_norm = float(np.clip(0.5 * (r_precision_cosine + 1.0), 0.0, 1.0))
+        reward = 0.75 * kinematic_reward + 0.25 * r_norm
+    elif asl_citizen_spot_recall is not None:
+        s_norm = float(np.clip(asl_citizen_spot_recall, 0.0, 1.0))
+        reward = 0.80 * kinematic_reward + 0.20 * s_norm
 
     details = {
         "format_score": fmt_score,
         "dur_score": dur_score,
-        "body_score": body_score,
+        "wrist_score": wrist_score,
+        "path_score": path_score,
         "hand_score": hand_score,
         "palm_score": palm_score,
         "face_score": face_score,
         "nmm_score": nmm_score,
         "smooth_score": smooth_score,
+        "has_semantic_judge": float(has_semantic),
         "total_reward": float(np.clip(reward, 0.0, 1.0)),
     }
     return round(details["total_reward"], 5), details
-
-
-import math  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -160,7 +190,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--train-parquet", nargs="+", required=True)
     p.add_argument("--eval-parquet", nargs="*", default=None, help="Held-out val/test parquets whose sentences are strictly excluded from train.")
     p.add_argument("--tokenizer-ckpt", type=Path, required=True, help="Path to fsq_tokenizer.pt")
-    p.add_argument("--gloss-jsonl", type=Path, default=None, help="Optional Nebius gloss/NMM cache JSONL.")
+    p.add_argument("--gloss-jsonl", type=Path, default=None, help="Nebius silver gloss/NMM cache JSONL.")
+    p.add_argument(
+        "--allow-missing-gloss",
+        action="store_true",
+        help="If set, emit '<gloss> UNANNOTATED </gloss>' instead of skipping clips without a real/silver gloss.",
+    )
     p.add_argument("--replay-jsonl", type=Path, default=None, help="Optional general-capability replay JSONL (messages column).")
     p.add_argument("--replay-ratio", type=float, default=0.20, help="Target fraction of general replay rows in SFT train.")
     p.add_argument("--output-dir", type=Path, required=True)
@@ -196,15 +231,22 @@ def main() -> None:
     train_clips = load_parquet_clips(args.train_parquet)
     sft_rows: list[dict[str, Any]] = []
     skipped_overlap = 0
+    skipped_missing_gloss = 0
     for c in train_clips:
         ns = normalize_english(c["english"])
         if not ns or ns in forbidden:
             skipped_overlap += 1
             continue
+        g_info = gloss_map.get(c["clip_id"], {})
+        gloss = (g_info.get("gloss") or c.get("gloss") or "").strip()
+        if not gloss:
+            if args.allow_missing_gloss:
+                gloss = "UNANNOTATED"
+            else:
+                skipped_missing_gloss += 1
+                continue
         codes = tok.encode_clip(c["xy"])
         motion_text = tok.codes_to_text(codes)
-        g_info = gloss_map.get(c["clip_id"], {})
-        gloss = g_info.get("gloss") or c.get("gloss") or c["english"].upper()
         nmm = g_info.get("nmm") or c.get("nmm_tag") or "neutral"
         sft_rows.append(
             {
@@ -212,6 +254,12 @@ def main() -> None:
                 "source": "asl",
                 "messages": format_asl_conversation(c["english"], gloss, nmm, motion_text),
             }
+        )
+
+    if not sft_rows:
+        raise RuntimeError(
+            f"Zero ASL rows built! (skipped_overlap={skipped_overlap}, skipped_missing_gloss={skipped_missing_gloss}). "
+            "Provide --gloss-jsonl with Nebius silver glosses or pass --allow-missing-gloss explicitly."
         )
 
     # Mix ~20% general-capability text replay (Competition Step 4 General check)
@@ -236,6 +284,7 @@ def main() -> None:
         "asl_rows": len(sft_rows) - replay_added,
         "general_replay_rows": replay_added,
         "skipped_eval_overlap": skipped_overlap,
+        "skipped_missing_gloss": skipped_missing_gloss,
         "output_train": str(out_train),
     }
     (args.output_dir / "dataset_build_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

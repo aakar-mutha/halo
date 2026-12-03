@@ -36,6 +36,8 @@ def test_dtw_metrics_zero_error_on_identical_and_bootstrap():
     clip = _make_clip(24, seed=1)
     m_same = compute_clip_pose_metrics(clip, clip, fps=15.0, nmm_hint="neutral")
     assert m_same["body_dtw_mpjpe"] < 1e-5
+    assert m_same["wrist_dtw_mpjpe"] < 1e-5
+    assert abs(m_same["wrist_path_ratio"] - 1.0) < 1e-4
     assert m_same["lhand_local_dtw_mpjpe"] < 1e-5
     assert m_same["rhand_local_dtw_mpjpe"] < 1e-5
     assert m_same["palm_facing_dtw_acc"] == 1.0
@@ -104,22 +106,44 @@ def test_nebius_parser_and_grpo_reward_prefers_valid_matching_motion():
     assert "neg:headshake" in reconciled
 
     # Check Halo conversation schema pins system prompt & normalizes English cleanly
-    msgs = format_asl_conversation("Don't go!", "NOT GO", "neg:headshake", "<motion> B001 L002 R003 F004 </motion>")
+    msgs = format_asl_conversation("Don't go!", "NOT GO", "neg:headshake", "<motion> a0a0a0a0a0a </motion>")
     assert msgs[0]["role"] == "system" and msgs[0]["content"] == ASL_SYSTEM_PROMPT
     assert normalize_english("  Don't   Go!! ") == "don't go"
     assert parse_structured_output(msgs[2]["content"])["gloss"] == "NOT GO"
 
     # GRPO reward scores valid reconstructed motion higher than garbage completion
-    cfg = FSQConfig(stride=3, hidden_dim=32, body_levels=(4, 4), lhand_levels=(4, 4), rhand_levels=(4, 4), face_levels=(4, 4))
+    cfg = FSQConfig(
+        stride=3,
+        hidden_dim=32,
+        torso_levels=(4, 4),
+        larm_levels=(4, 4),
+        rarm_levels=(4, 4),
+        lhand_levels=(4, 4),
+        rhand_levels=(4, 4),
+        face_levels=(4, 4),
+    )
     tok = FactoredASLTokenizer(cfg).eval()
     ref_xy = _make_clip(24, seed=9)
     codes = tok.encode_clip(ref_xy)
     good_completion = f"<gloss> BREAD BAKE </gloss>\n<nmm> neutral </nmm>\n{tok.codes_to_text(codes)}"
     bad_completion = "Sure! Here is how you sign it in English."
 
-    r_good, _ = score_grpo_completion(good_completion, ref_xy=ref_xy, ref_nmm_hint="neutral", tokenizer=tok)
+    r_good, d_good = score_grpo_completion(good_completion, ref_xy=ref_xy, ref_nmm_hint="neutral", tokenizer=tok)
     r_bad, _ = score_grpo_completion(bad_completion, ref_xy=ref_xy, ref_nmm_hint="neutral", tokenizer=tok)
     assert r_good > r_bad + 0.15
+    assert "wrist_score" in d_good and "path_score" in d_good and d_good["has_semantic_judge"] == 0.0
+
+    # Semantic judge boost and strict require_semantic_judge guard
+    r_sem, d_sem = score_grpo_completion(
+        good_completion,
+        ref_xy=ref_xy,
+        ref_nmm_hint="neutral",
+        tokenizer=tok,
+        r_precision_cosine=0.95,
+        asl_citizen_spot_recall=0.9,
+        require_semantic_judge=True,
+    )
+    assert d_sem["has_semantic_judge"] == 1.0 and r_sem > r_bad + 0.20
 
 
 def test_halo_ft_mistral_yaml_configs_parse_cleanly():
