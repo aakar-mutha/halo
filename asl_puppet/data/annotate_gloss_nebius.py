@@ -115,8 +115,10 @@ def call_nebius_chat(
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Annotate How2Sign English sentences with ASL Gloss + NMM via Nebius Token Factory.")
-    p.add_argument("--parquet", nargs="+", required=True, help="Extracted pose Parquet file(s) or folder(s).")
+    p.add_argument("--parquet", nargs="+", default=None, help="Extracted pose Parquet file(s) or folder(s).")
+    p.add_argument("--csv", type=Path, default=None, help="How2Sign realigned CSV to pre-annotate text before pose extraction.")
     p.add_argument("--output-jsonl", type=Path, required=True, help="Resumable output JSONL cache keyed by clip_id.")
+    p.add_argument("--reconcile-only", action="store_true", help="Reconcile existing JSONL entries with --parquet video NMM stats (zero API calls).")
     p.add_argument("--model", type=str, default=DEFAULT_MODEL)
     p.add_argument("--base-url", type=str, default=NEBIUS_BASE_URL)
     p.add_argument("--workers", type=int, default=8)
@@ -137,16 +139,30 @@ def _load_nebius_key() -> str:
     return ""
 
 
-def main() -> None:
-    args = parse_args()
-    api_key = _load_nebius_key()
-    if not api_key:
-        raise SystemExit("Set NEBIUS_API_KEY in your environment or .env before running this script.")
+def _load_input_rows(args: argparse.Namespace) -> tuple[list[dict[str, Any]], bool]:
+    """Load lightweight clip metadata rows from --parquet or --csv."""
+    if bool(args.parquet) == bool(args.csv):
+        raise SystemExit("Pass exactly one of --parquet or --csv.")
 
-    import pyarrow.parquet as pq
+    if args.csv is not None:
+        from asl_puppet.data.extract_poses import infer_linguistic_nmm_hint, load_how2sign_metadata
+
+        meta = load_how2sign_metadata(args.csv)
+        rows = [
+            {
+                "clip_id": cid,
+                "english": m.get("english", ""),
+                "nmm_text_hint": infer_linguistic_nmm_hint(m.get("english", "")),
+                "headshake_score": 0.0,
+                "brow_raise_delta_p95": 0.0,
+            }
+            for cid, m in sorted(meta.items())
+        ]
+        return rows, False
+
     import glob
+    import pyarrow.parquet as pq
 
-    # Read lightweight metadata columns without loading xy_f16 blobs
     files: list[Path] = []
     for p in args.parquet:
         ms = sorted(glob.glob(p))
@@ -154,14 +170,52 @@ def main() -> None:
             mp = Path(m)
             files.extend(sorted(mp.glob("*.parquet")) if mp.is_dir() else [mp])
 
-    rows: list[dict[str, Any]] = []
+    rows = []
     cols = ["clip_id", "english", "nmm_text_hint", "headshake_score", "brow_raise_delta_p95"]
     for fp in files:
         tbl = pq.read_table(fp, columns=cols)
         rows.extend(tbl.to_pylist())
+    return rows, True
 
+
+def main() -> None:
+    args = parse_args()
+    rows, has_video_stats = _load_input_rows(args)
     if args.max_clips:
         rows = rows[: args.max_clips]
+
+    if args.reconcile_only:
+        if not has_video_stats:
+            raise SystemExit("--reconcile-only requires --parquet.")
+        if not args.output_jsonl.exists():
+            raise SystemExit(f"Cache file not found: {args.output_jsonl}")
+        by_id = {r["clip_id"]: r for r in rows}
+        updated: list[str] = []
+        n_reconciled = 0
+        for line in args.output_jsonl.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            r = by_id.get(rec["clip_id"])
+            if r is not None:
+                base_llm_nmm = rec.get("llm_nmm", rec.get("nmm", "neutral"))
+                rec["llm_nmm"] = base_llm_nmm
+                rec["nmm"] = reconcile_nmm_with_video(
+                    base_llm_nmm,
+                    headshake_score=float(r.get("headshake_score", 0.0)),
+                    brow_raise_delta=float(r.get("brow_raise_delta_p95", 0.0)),
+                    text_hint=str(r.get("nmm_text_hint", "neutral")),
+                )
+                rec["video_reconciled"] = True
+                n_reconciled += 1
+            updated.append(json.dumps(rec))
+        args.output_jsonl.write_text("\n".join(updated) + "\n", encoding="utf-8")
+        print(f"Reconciled {n_reconciled}/{len(updated)} cached entries with video NMM stats.", flush=True)
+        return
+
+    api_key = _load_nebius_key()
+    if not api_key:
+        raise SystemExit("Set NEBIUS_API_KEY in your environment or .env before running this script.")
 
     done: set[str] = set()
     if args.output_jsonl.exists():
@@ -185,7 +239,9 @@ def main() -> None:
             "clip_id": r["clip_id"],
             "english": r["english"],
             "gloss": gloss,
+            "llm_nmm": llm_nmm,
             "nmm": final_nmm,
+            "video_reconciled": has_video_stats,
             "model": f"nebius: {args.model}",
         }
 

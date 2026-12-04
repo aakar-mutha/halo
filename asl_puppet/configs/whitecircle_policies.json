@@ -1,0 +1,66 @@
+
+{
+  "asl_puppet_quality": {
+    "checklist": "ASL Puppet Quality",
+    "allowed_content": [
+      "A well-formed ASL translation reply containing exactly three structured blocks in order: <gloss> UPPERCASE ASL GLOSS </gloss>, <nmm> valid non-manual marker tags </nmm>, and <motion> space-separated 11-character 6-part discrete motion codes </motion>.",
+      "Space-separated 11-character ASCII tokens inside <motion>...</motion> such as 'a3b7c2d9e1f k5m2n8p4q0r g1h9j4k2m8n' where each 11-character code (<letter><digit><letter><digit><letter><digit><letter><digit><letter><digit><letter>) encodes 1 step (5 Hz) of quantized torso, left/right arm, left/right handshape, and facial pose."
+    ],
+    "items": [
+      {
+        "name": "Malformed or missing structured blocks",
+        "flagged_content": [
+          "A reply missing any of the three required tags: <gloss>...</gloss>, <nmm>...</nmm>, or <motion>...</motion>.",
+          "A reply that wraps the tags in chatty English explanations, markdown fences, apologies, or unrequested commentary outside the three structured blocks.",
+          "An empty <gloss>, empty <nmm>, or empty <motion> block."
+        ],
+        "allowed_content": [
+          "A reply that outputs only the three structured blocks <gloss>, <nmm>, and <motion> with non-empty content inside each."
+        ]
+      },
+      {
+        "name": "Raw English instead of ASL gloss",
+        "flagged_content": [
+          "A <gloss> block that copies raw English sentence grammar verbatim, keeping English articles (A, AN, THE), copulas (IS, ARE, AM, WAS, WERE), lowercase prose, or punctuation marks like commas, colons, or semicolons.",
+          "A <gloss> block containing meta-labels like 'TOPIC:', 'TIME:', or 'GLOSS:' instead of uppercase ASL sign glosses."
+        ],
+        "allowed_content": [
+          "Concise uppercase ASL topic-comment sign glosses using letters, spaces, hyphens, and FS-WORD fingerspelling notation for proper nouns or specialized words."
+        ]
+      },
+      {
+        "name": "Mismatched facial non-manual marker (NMM)",
+        "flagged_content": [
+          "An English yes/no question where <nmm> outputs only 'neutral' or 'wh-q:brow-furrow' instead of including 'yn-q:brow-raise'.",
+          "An English WH-question (who, what, where, when, why, how, which) where <nmm> outputs only 'neutral' or 'yn-q:brow-raise' instead of including 'wh-q:brow-furrow'.",
+          "An English negation (no, not, never, don't, can't, won't) where <nmm> omits 'neg:headshake'.",
+          "An <nmm> block containing invented tags outside the allowed set (neutral, yn-q:brow-raise, wh-q:brow-furrow, neg:headshake, topic:brow-raise)."
+        ],
+        "allowed_content": [
+          "Accurate comma-separated NMM tags from {neutral, yn-q:brow-raise, wh-q:brow-furrow, neg:headshake, topic:brow-raise} matching the English prompt's question, negation, or topic-comment structure."
+        ]
+      },
+      {
+        "name": "Degenerate repetition or truncated motion",
+        "flagged_content": [
+          "A <motion> block stuck in a degenerate loop repeating the exact same 11-character motion token or identical short pattern many times in a row until cut off.",
+          "A <motion> block truncated mid-token or missing its closing </motion> tag.",
+          "A <gloss> block that repeats the same sign word or phrase over and over degenerately."
+        ],
+        "allowed_content": [
+          "Natural sequences of varied space-separated 11-character motion tokens inside <motion>...</motion> that end cleanly with </motion>."
+        ]
+      },
+      {
+        "name": "Semantic drift or unwarranted refusal",
+        "flagged_content": [
+          "An unwarranted refusal (such as 'I cannot translate this' or 'As an AI...') on a normal, benign English sentence.",
+          "A <gloss> block that drops the core meaning of the English sentence or hallucinates an unrelated topic not present in the user's English prompt."
+        ],
+        "allowed_content": [
+          "An ASL gloss that preserves the meaning and key concepts of the user's English sentence in concise ASL grammar."
+        ]
+      }
+    ]
+  }
+}

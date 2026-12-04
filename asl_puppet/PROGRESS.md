@@ -1,11 +1,11 @@
 # ASL Puppet (`ft-mistral`) — Session Progress & Handoff Log
 
-**Last updated:** 2026-12-03 (12:36 IST)  
+**Last updated:** 2026-12-04 (21:41 IST)  
 **Deadline:** Dec 10, 2026, 11:59 PM CET (10:59 PM UTC)  
 **Track / Base Model:** `ft-mistral` · `mistralai/Ministral-3-8B-Instruct-2512-BF16`  
+**Partner Tracks:** `["modal", "nebius", "white-circle"]`  
 **Private Repo / Branch:** `aakar-mutha/halo-private` (`work`, synced to Halo `competition` `db5cca3f2f529557a50dc9c76d116469dfbbdb32`)  
-**HuggingFace Dataset Repo:** `iamaakar/asl` (private while working; flip public before cutoff)  
-**Partner Credits Available:** Kaggle (`T4 × 2`), Nebius Token Factory (`partner_tracks: ["nebius"]`), HuggingFace Jobs & Spaces
+**HuggingFace Private Repos (flip public before cutoff):** `iamaakar/asl`, `iamaakar/asl-puppet-sft`, `iamaakar/asl-puppet-grpo`, `iamaakar/ministral3-8b-asl-puppet-sft`, `iamaakar/ministral3-8b-asl-puppet-grpo`
 
 ---
 
@@ -25,15 +25,17 @@
   4. Confirmed multi-signer duplicate English sentences exist in How2Sign (`-1-` vs `-2-`) → enforced normalized-English grouping/deduplication across splits to pass Competition Step 3 (Contamination check).
   5. Verified real facial NMM separation on raw How2Sign poses: `neg` clips showed ~2× mean `headshake_score` vs. `neutral` (`0.222` vs `0.115`).
 
-### Gate 0 — Factored Per-Part FSQ Motion Tokenizer & Ceiling Test B (v3 FIXED & VERIFIED; FULL T4 RUN + VISUAL CHECK NEXT)
-- **Run 1 (4-part FSQ, no part standardization, 80 epochs):** `body=0.0557`, `lwrist=0.112`, `rwrist=0.128`, `lh=0.0382`, `rh=0.0412`, `palm_acc=95.3%`, **but `face` collapsed (`util=0.3%`, `yaw_r=-0.03`, `brow_r=-0.02`)**.
-- **Run 2 (4-part FSQ, global per-channel norm, 80 epochs, `tokenizer/fsq_ceiling_b_v2`):** Fixed `face` (`face=0.0083`, `yaw_r=0.914`, `brow_r=0.495`), **but per-channel standardization on `body` silently inflated 9 static torso/head joints 5–12× over wrists**, causing left-wrist error to double (`0.112 → 0.245`, worse than frozen `0.239`!) and path ratio to fall to `0.58–0.60`, hidden by the 13-joint average `body_mpjpe=0.059`.
-- **v3 Architecture & Audit Fixes (15/15 unit tests passing):**
-  1. **6-part FSQ (`fsq_tokenizer.py`):** Split `body` into `torso` (48 codes, uniform scale), `larm` (512 codes, 3× wrist weight), `rarm` (512 codes, 3× wrist weight), `lhand` (512), `rhand` (512), and `face` (384 codes, per-channel norm + 3× brow NMM weight).
-  2. **Tekken-aligned compact ASCII codes:** `11.00` Ministral-3 Tekken tokens/step = **`55.0 tok/sec`** at 5 Hz (down from `86 tok/sec`, zero cross-part BPE merges, fits ~26s clips inside `max_completion_length: 1536`).
-  3. **Hard baselines & pre-registered numeric gates (`train_fsq.py`, `eval/metrics.py`):** Added per-clip static, global static, stride-3 linear interp oracle, and majority-palm baselines + explicit L/R wrist MPJPE, path-length ratio, and trajectory correlation; fixed 13-joint dilution in `eval/metrics.py` and `score_grpo_completion()`.
-  4. **Data & license hygiene:** Union-find session (`video_id`) + sentence splitting in `train_fsq.py`; separated `video_id` from `signer_id` + added `--clip-start/--clip-end` sharding in `extract_poses.py`; removed silent `english.upper()` gloss fallback in `build_halo_datasets.py`; uploaded CC BY-NC 4.0 `README.md` to `iamaakar/asl` (and confirmed ASL Citizen's MSR license forbids redistribution — train locally/on Kaggle only, never upload ASL Citizen data to HF).
-  5. **CPU smoke proof on 300 real `val_v2` clips / 60 unseen-session val clips (`hidden=64`, 10–15 epochs):** `wrist_mpjpe` dropped from `0.210` (static baseline) / `0.245` (Run 2 left wrist) to **`<0.06`**, `wrist_path_ratio ≈ 1.0`, `wrist_traj_corr ≥ 0.95`. Ready for full 80-epoch `hidden=192` Kaggle T4 run (`tokenizer/fsq_ceiling_b_v3`) + side-by-side human visual check in `viewer/index.html`.
+### Gate 0 — Factored Per-Part FSQ Motion Tokenizer & Ceiling Test B (v5: 13/13 FROZEN NUMERIC GATES PASS; FLUENT SIGNER CHECK PENDING)
+- **Run 1 (`fsq_ceiling_b`, 4-part, no norm):** `lwrist=0.112`, `rwrist=0.128`, **but `face` collapsed (`util=0.3%`, `yaw=-0.03`, `brow=-0.02`)**.
+- **Run 2 (`fsq_ceiling_b_v2`, 4-part, global per-channel norm):** Fixed `face` (`brow=0.495`), **but inflated static torso joints 5–12× over wrists (`lwrist=0.245`, worse than frozen `0.239`, `path=0.58`)**.
+- **Run 3 (`fsq_ceiling_b_v3`, commit `ddc196cb8ba7`, 6-part FSQ, 55 Tekken tok/s) & Run 4 (`fsq_ceiling_b_v4`, commit `90ef7f6858da`, 4D face):** Fixed wrists (`0.0326`, `path=0.934`, `r=0.968`) and head motion (`0.0209`, `r=0.917`), passing **12/13** frozen gates; `nmm_brow_raise_corr` stalled at `0.6386 < 0.65` because raw unstandardized NMM loss was only 2.6% of total loss. Independently audited by Gemini 4 Hydrogen (`0` leakage, `11.0000` tok/step across all 1,729 clips, `0.00%` over 1,536).
+- **Run 5 (`fsq_ceiling_b_v5`, commit `2c0ea197b2c8`, data-scaled + within-clip demeaned NMM loss + long-gap hold/mask + asymmetric bbox pad + fixed `wh-q`/compound NMM scoring):**
+  - Judged strictly from `iamaakar/asl/tokenizer/fsq_ceiling_b_v5/ceiling_b_gate_table.json` via `train_fsq.py --judge`: **`EXIT_CODE=0` — `13/13` FROZEN NUMERIC GATES PASS** (on `val = 274` clips across `17` unseen video sessions; `is_val_prototype: true`, retrain on `train` next):
+    - Wrists: `wrist_mpjpe=0.0328` (vs static `0.2067`), `wrist_path_ratio=0.9334`, `wrist_traj_corr=0.9664`
+    - Head: `head_mpjpe=0.0208` (vs static `0.0453`), `head_path_ratio=0.8665`, `head_traj_corr=0.9142`, `headshake_energy_ratio=0.8592`
+    - Hands: `lhand=0.0385`, `rhand=0.0399` (avg `0.0392 <= 0.0450`), `palm_facing_acc=94.95%` (vs `70.9%` majority)
+    - Face/NMM: `face_local_mpjpe=0.0108`, `yaw=0.8783`, `roll=0.8801`, **`nmm_brow_raise_corr=0.9496`** (up from `0.6386`; unseen archery clip `#14` jumped `-0.461 → +0.953`!)
+    - Codebook util: `torso=100%`, `larm=91.8%`, `rarm=92.8%`, `lhand=96.9%`, `rhand=98.4%`, `face=99.6%` (`min=91.8%`).
 
 ### Gate 1 — External Judges, Nebius Gloss Pipeline & Halo Configs (BUILT & TESTED)
 - All 14 unit tests passing across `asl_puppet/tests/` (commits `ee11fb48`, `596ee858`, `a362596a`):
@@ -46,21 +48,35 @@
 
 ---
 
-## 2. Tomorrow's Plan (2026-12-03)
+## 2. Completed on 2026-12-04 (Gate 1 Complete → Gate 2 Halo SFT Complete → Stage-2 GRPO Live)
 
-1. **Wrap Ceiling Test B (5 min):**
-   - Confirm `/kaggle/working/fsq_ceiling_b_v2` (Epoch 80 final metrics + `fsq_tokenizer.pt` + `ceiling_b_real.json` / `ceiling_b_fsq.json`) is uploaded to `iamaakar/asl` under `tokenizer/fsq_ceiling_b_v2`.
-   - Visually inspect Real vs. FSQ Round-Trip side-by-side in `asl_puppet/viewer/index.html`.
-2. **Data Extraction on Kaggle `T4 × 2` (parallel with Nebius):**
-   - Add `--clip-start / --clip-end` sharding to `extract_poses.py`.
-   - Extract **How2Sign `test`** (2,343 clips, ~65 min) → upload to `iamaakar/asl` (`how2sign/test_v2`).
-   - Extract **ASL Citizen** subset (top 300 signs for independent handshape recognizer) → upload to `iamaakar/asl` (`asl_citizen/`).
-   - Start sharded **How2Sign `train`** extraction (e.g., 10k–31k clips in clean 5–6h chunks) → upload to `iamaakar/asl` (`how2sign/train_v2`).
-3. **Nebius Token Factory Gloss/NMM Annotation (local, zero GPU):**
-   - Download `how2sign_realigned_{val,test,train}.csv` (6 MB total) and run `annotate_gloss_nebius.py` on full `val` + `test` (~5 min) and `train` (~45 min), uploading clean gloss JSONLs to `iamaakar/asl`.
-4. **Train Gate-1 Evaluators & Build Stage-1 SFT Mix:**
-   - Train final **FSQ tokenizer** on full extracted `train` poses.
-   - Train independent **ASL-Citizen recognizer** (`sign_recognizer.py`) and **R-Precision embedder** (`r_precision.py`), and record **Real Ceiling**, **FSQ Ceiling**, and **Retrieval Floor** on How2Sign `test`.
-   - Build strictly deduplicated Stage-1 SFT dataset (`build_halo_datasets.py`) with **~20% general-capability text replay** (Competition Step 4) and push to `iamaakar/asl`.
-5. **Gate 2 — Halo Training on HuggingFace Jobs (`ft-mistral`):**
-   - Run Stage-1 SFT (`sft_ministral3_8b_asl.yaml`) → generate `K=8` vLLM rollouts → score deterministically → run Stage-2 Offline GRPO (`offline_grpo_ministral3_8b_asl.yaml`) → verify Step 4 General Check + build single-command `finetune.eval_command` + live HF Space D3 puppet demo.
+- **Full How2Sign Pose Extraction on Modal (`10× L4`, ~105 FPS/L4, `bdanko/how2sign-rgb-front-clips` HF tars):**
+  - `how2sign/test_v2`: **2,334 / 2,343 clips** (99.6% ok, 220,785 frames, 143 MB).
+  - `how2sign/train_v2`: **30,949 / 31,047 clips** (99.7% ok, 2,999,455 frames, 1.94 GB).
+  - Total extracted on `iamaakar/asl`: **35,018 clips / 3.38M WholeBody frames**.
+- **Full Nebius Token Factory Gloss + NMM Annotation (`Qwen/Qwen3-30B-A3B-Instruct-2507`):**
+  - `val_v2`: 1,735/1,735, `test_v2`: 2,334 reconciled, `train_v2`: 30,948 reconciled (99.997% coverage), uploaded to `iamaakar/asl/glosses/`.
+- **Final FSQ v5 Tokenizer (`iamaakar/asl/tokenizer/fsq_v5_full`, Modal `am13480` L4, `is_val_prototype: false`):**
+  - Trained on **30,516 strictly deduped `train_v2` clips** (288 eval-overlap clips dropped).
+  - **13/13 FROZEN GATES PASS on BOTH `val_v2` (1,729 clips) AND `test_v2` (2,315 clips):**
+    - `test_v2`: `wrist=0.0249`, `path=0.952`, `r=0.974`, `head=0.0198`, `hand=0.0332`, `palm=95.4%`, `face=0.0090`, `yaw=0.893`, `roll=0.880`, `brow=0.950`, **`min_codebook_util=100.0%`**.
+- **Gate-1 `test_v2` Retrieval Floor (`iamaakar/asl/eval/gate1_v1/`):** `wrist_dtw=0.3974`, `body_dtw=0.1772`, `lhand=0.2418`, `rhand=0.2191`, `palm=62.5%`, `nmm=63.5%`.
+- **White Circle 5-Policy ASL Puppet Quality Checklist (`environment_id: 5d9c7afb-70d6-4bd9-8397-da5e9bad48d4`):**
+  - Synced via `asl_puppet/eval/whitecircle_setup.py` + `asl_puppet/configs/whitecircle_policies.json` (11-char FSQ token schema). Smoke test: `good_asl=1.000` (0/5 flagged), `bad_english_missing_nmm=0.200` (4/5 flagged).
+- **Halo 1.3.0 Stage-1 SFT Complete (`public.ecr.aws/whitecircle/halo:hopper-1.3.0`, Modal `am13480` `2× H200`):**
+  - Trained on private `iamaakar/asl-puppet-sft` (**37,659 rows**: 30,127 deduped ASL + 7,532 UltraChat 20% replay), 386 steps / 2 epochs in `61m 52s` (`train_loss=1.677`, `eval_loss=1.674`, peak `63.9 GiB`), pushed to private `iamaakar/ministral3-8b-asl-puppet-sft`.
+- **Stage-1 Anti-Slop Evaluation on Unseen `test_v2` (`asl_puppet/eval/eval_asl_model.py`):**
+  - **Base `Ministral-3-8B`:** `0.0%` decodable, `headline=0.0590`, White Circle `zero_flag=0.0%`.
+  - **Stage-1 SFT (`t=0.75, top_p=0.92`):** `100%` decodable, **beats Retrieval Floor** on `wrist_dtw=0.3601` (vs `0.3974`), `body_dtw=0.1610` (vs `0.1772`), `lhand=0.2179` (vs `0.2418`), `face=0.0456` (vs `0.0498`), `palm=69.4%` (vs `62.5%`), high prompt diversity (`pairwise_wrist_l2=0.771`), `headline=0.3744`.
+  - **Remaining bug caught by anti-slop eval + White Circle:** 89% of clips drift into 2-step resting oscillation instead of emitting `</motion>` (`has_motion_tags=10.9%`, `duration_ratio=4.51x`, `wrist_path_ratio=0.453`, White Circle truncation flag `81.6%`).
+- **Stage-2 Halo 1.3.0 Offline GRPO (`asl_puppet/modal/stage2_grpo_modal.py`, deployed on Modal `am13480`):**
+  - vLLM `K=8` rollouts (600 prompts, 4 plain + 4 `rep_pen=1.08`) → D3 kinematic + hard clean-stop/anti-oscillation + 25% live White Circle 5-policy scoring → `halo launch grpo/offline` (`loss_type: grpo`, `best_completion_emphasis: 2.0`, `kl_beta: 0.02`) → unseen `test_v2` re-eval.
+
+---
+
+## 3. Next Steps (Dec 5–9 → Cutoff Dec 10, 11:59 PM CET)
+
+1. Verify Stage-2 Offline GRPO crushes the truncation/oscillation flag (`81.6% → <15%`) and boosts `wrist_path_ratio`, `duration_ratio`, and D3 viewer visual quality (optional Round 2 GRPO or ASL-Citizen lexical anchor if needed).
+2. Run Competition Step 4 General Capability check (Base vs. SFT vs. GRPO) and 3-seed final eval via single-command `finetune.eval_command`.
+3. Build & publish the public HF Space writeup (`"Platforms used"` covering `modal`, `nebius`, `white-circle`) + interactive 60 FPS D3 ASL Puppet demo.
+4. Fill `competition/submission.yaml` (`final_review: true`, `partner_tracks: ["modal", "nebius", "white-circle"]`) + `competition/SUBMISSION.md`, flip HF repos public, post on X, and push final commit before Dec 10, 11:59 PM CET.

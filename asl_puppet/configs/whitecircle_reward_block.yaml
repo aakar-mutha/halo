@@ -1,0 +1,7 @@
+rewards:
+  - source: whitecircle
+    name: asl_puppet_quality
+    environment_id: 5d9c7afb-70d6-4bd9-8397-da5e9bad48d4
+    weight: 0.25
+    max_concurrency: 4
+    checklist: [0c617912-5900-47e9-934a-11fbb4937ced, 959a1c59-dfdf-45b5-99c3-fcdee8f6318a, 50d66250-ea6c-4856-8876-bb409e645ceb, e9852c55-ee28-48c1-aec2-0886255631de, 2fadf7e4-e233-4310-b4e6-0ac2392f7ba2]

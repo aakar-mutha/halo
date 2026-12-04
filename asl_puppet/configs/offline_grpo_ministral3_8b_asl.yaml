@@ -6,17 +6,18 @@
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True halo launch grpo/offline asl_puppet/configs/offline_grpo_ministral3_8b_asl.yaml -n 8
 
 # --- Model (Stage-1 SFT checkpoint) ---
-model_name_or_path: checkpoints/sft-ministral3-8b-asl-puppet
+model_name_or_path: /mnt/halo/checkpoints/sft-ministral3-8b-asl-puppet
 use_liger_kernel: false
 
-# --- Dataset (pre-scored K=8 rollouts per prompt) ---
+# --- Dataset (pre-scored K=8 rollouts per prompt, blended kinematic + White Circle 5-policy rewards) ---
 dataset:
-- iamaakar/asl@offline_grpo_r1
+- iamaakar/asl-puppet-grpo@train
 test_size: 0.05
 
 # --- Offline GRPO Hyperparameters ---
 advantage_method: quantile_norm
-loss_type: dapo
+loss_type: grpo                       # equal weight per completion regardless of length (short clean stops vs long truncated loops)
+best_completion_emphasis: 2.0         # 2x weight on winning clean-stopping expressive signing completions
 kl_beta: 0.02                         # KL anchor preserves Stage-1 general capabilities (Competition Step 4)
 initial_min_log_prob: -0.5            # ramps smoothly down to prevent probability collapse
 min_log_prob: -3.0
@@ -25,7 +26,7 @@ drop_degenerate_groups: true
 # --- Training ---
 per_device_train_batch_size: 1
 per_device_eval_batch_size: 1
-num_train_epochs: 1.0
+num_train_epochs: 2.0
 gradient_accumulation_steps: 8
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:
@@ -38,10 +39,10 @@ seed: 42
 
 # --- Sequence Lengths ---
 max_prompt_length: 512
-max_completion_length: 1536
+max_completion_length: 1200
 
 # --- Output ---
-output_dir: checkpoints/grpo-ministral3-8b-asl-puppet
+output_dir: /mnt/halo/checkpoints/grpo-ministral3-8b-asl-puppet
 save_steps: 100
 eval_strategy: steps
 eval_steps: 50
@@ -51,6 +52,7 @@ save_only_model: true
 # --- Logging ---
 logging_steps: 1
 logging_first_step: true
+enable_efficiency_metrics: true
 report_to: none
 
 # --- Data ---
