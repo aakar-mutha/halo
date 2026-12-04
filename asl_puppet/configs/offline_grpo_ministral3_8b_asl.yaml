@@ -46,6 +46,7 @@ output_dir: /mnt/halo/checkpoints/grpo-ministral3-8b-asl-puppet
 save_steps: 100
 eval_strategy: steps
 eval_steps: 50
+generate_eval_examples: false
 save_total_limit: 2
 save_only_model: true
 

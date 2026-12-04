@@ -68,6 +68,7 @@ vllm_image = (
             "HF_DATASETS_CACHE": "/tmp/hf/datasets",
             "TMPDIR": "/tmp",
             "HF_HUB_ENABLE_HF_TRANSFER": "0",
+            "VLLM_USE_V2_MODEL_RUNNER": "0",
         }
     )
     .add_local_dir(str(_REPO_ASL_PUPPET), remote_path="/root/asl_puppet")
@@ -188,17 +189,41 @@ def generate_rollouts_vllm(
     )
 
     volume.reload()
-    tok = AutoTokenizer.from_pretrained(SFT_CKPT_VOL, trust_remote_code=True)
+
+    # Copy top-level checkpoint files to fast local NVMe so safetensors mmap never stalls on FUSE Volume.
+    import shutil
+
+    local_model_dir = Path("/tmp/sft_model")
+    if local_model_dir.exists():
+        shutil.rmtree(local_model_dir)
+    local_model_dir.mkdir(parents=True, exist_ok=True)
+    t_cp = time.time()
+    src_dir = Path(SFT_CKPT_VOL)
+    copied_bytes = 0
+    for item in sorted(src_dir.iterdir()):
+        if item.is_file():
+            shutil.copy2(item, local_model_dir / item.name)
+            copied_bytes += item.stat().st_size
+    print(
+        f"[rollouts] Staged {copied_bytes / 1e9:.2f} GB checkpoint to {local_model_dir} in {time.time() - t_cp:.1f}s",
+        flush=True,
+    )
+
+    tok = AutoTokenizer.from_pretrained(str(local_model_dir), trust_remote_code=True)
     prompt_msgs = [format_asl_conversation(r["english"], "", "", "", include_assistant=False) for r in selected]
     rendered = [tok.apply_chat_template(m, tokenize=False, add_generation_prompt=True) for m in prompt_msgs]
 
+    t_init = time.time()
     llm = LLM(
-        model=SFT_CKPT_VOL,
+        model=str(local_model_dir),
         dtype="bfloat16",
         max_model_len=4096,
         gpu_memory_utilization=0.90,
+        enforce_eager=True,
+        limit_mm_per_prompt={"image": 0},
         trust_remote_code=True,
     )
+    print(f"[rollouts] vLLM engine ready in {time.time() - t_init:.1f}s", flush=True)
 
     k_plain = k_per_prompt // 2
     k_reppen = k_per_prompt - k_plain
@@ -220,9 +245,27 @@ def generate_rollouts_vllm(
         seed=seed + 1000,
     )
 
+    def _chunked_generate(tag: str, sp: Any, chunk_size: int = 150) -> list[Any]:
+        all_outs: list[Any] = []
+        n_chunks = (len(rendered) + chunk_size - 1) // chunk_size
+        t_pass = time.time()
+        for ci in range(n_chunks):
+            sl = rendered[ci * chunk_size : (ci + 1) * chunk_size]
+            tc = time.time()
+            chunk_outs = llm.generate(sl, sp, use_tqdm=False)
+            all_outs.extend(chunk_outs)
+            n_toks = sum(len(o.token_ids) for req in chunk_outs for o in req.outputs)
+            dt = max(time.time() - tc, 1e-3)
+            print(
+                f"[rollouts] {tag} chunk {ci + 1}/{n_chunks}: {len(chunk_outs)} prompts, "
+                f"{n_toks} tok in {dt:.1f}s ({n_toks / dt:.0f} tok/s, elapsed={time.time() - t_pass:.1f}s)",
+                flush=True,
+            )
+        return all_outs
+
     t_gen = time.time()
-    outs_a = llm.generate(rendered, sp_plain)
-    outs_b = llm.generate(rendered, sp_reppen)
+    outs_a = _chunked_generate("rep=1.00", sp_plain)
+    outs_b = _chunked_generate("rep=1.08", sp_reppen)
     gen_sec = round(time.time() - t_gen, 1)
 
     out_dir = Path("/mnt/halo/grpo")
