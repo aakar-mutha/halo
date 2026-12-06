@@ -155,10 +155,9 @@ def run_stage1_v2_sft(
         if resumable:
             cmd.append(f"--resume_from_checkpoint={resumable[-1]}")
         else:
-            # Clean any partial model-only checkpoints from an earlier interrupted run so HF save stays spotless
-            for p in list(ckpt_root.iterdir()):
-                if p.is_dir() and p.name.startswith("checkpoint-"):
-                    shutil.rmtree(p, ignore_errors=True)
+            # Clear stale/partial non-resumable output dir so Halo's empty-dir check passes cleanly
+            shutil.rmtree(ckpt_root, ignore_errors=True)
+            halo_vol.commit()
     if push_to_hub:
         cmd.extend([f"--push_to_hub=true", f"--hub_model_id={SFT_V2_HUB_MODEL}", "--hub_private_repo=true"])
 
