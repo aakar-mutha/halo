@@ -240,53 +240,122 @@ def eval_intelligibility_modal(
     cpu=8,
     memory=32768,
     timeout=3600,
-    volumes={"/mnt/halo": halo_vol},
+    volumes={"/mnt/halo": halo_vol, "/vol": data_vol},
     secrets=[hf_secret],
 )
 def generate_lewis_rollouts_vllm(
-    n_isolated_prompts: int = 400,
+    n_isolated_prompts: int = 350,
     n_sentence_prompts: int = 350,
+    n_reverse_prompts: int = 250,
     k_per_prompt: int = 8,
+    tokenizer_tag: str = "fsq_v6_full",
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Generate K=8 rollouts per prompt via vLLM on 1x H200 for Lewis Signaling-Game Offline GRPO."""
-    import pyarrow.parquet as pq
-    from huggingface_hub import hf_hub_download, snapshot_download
+    """Generate K=8 rollouts per prompt via vLLM on 1x H200 for Lewis Signaling-Game Offline GRPO.
+
+    Covers all 3 locked v5 pillars (Isolated Production across full 2,731 lexicon, Multi-Sign Sentences
+    strictly deduped against eval sets via exact + Jaccard>=0.75, and Reverse Sign Reading on `train` signers only!).
+    """
+    import re
+    from collections import defaultdict
+    import torch
+    from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
 
-    from asl_puppet.eval.eval_intelligibility import prompt_isolated_sign, prompt_sentence_asl
+    from asl_puppet.data.convert_asl_citizen import extract_phonological_plan
+    from asl_puppet.eval.eval_intelligibility import prompt_isolated_sign, prompt_reverse_read, prompt_sentence_asl
     from asl_puppet.synthesis.sign_composer import normalize_gloss_key
+    from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
+    from asl_puppet.tokenizer.train_fsq import load_parquet_clips
 
     t0 = time.time()
     rng = random.Random(seed)
     tok_hf = _get_hf_token()
     halo_vol.reload()
+    data_vol.reload()
 
-    # Load Top-500 Recognizer vocab + Nebius train programs
+    # Download recognizers (500 + 2731), Nebius train programs, FSQ v6, and held-out eval texts for strict Jaccard>=0.75 dedup
     snap = Path(
         snapshot_download(
             repo_id=DATA_REPO,
             repo_type="dataset",
             allow_patterns=[
+                f"tokenizer/{tokenizer_tag}/fsq_tokenizer.pt",
                 "eval/asl_citizen_recognizer_v2_k500/asl_citizen_recognizer.pt",
+                "eval/asl_citizen_recognizer_v3_k2731/asl_citizen_recognizer.pt",
                 "glosses/nebius_asl_programs_train_10k.jsonl",
+                "how2sign/val_v2/*.parquet",
+                "how2sign/test_v2/*.parquet",
+                "eval/heldout_test_programs.jsonl",
             ],
             token=tok_hf,
         )
     )
-    import torch
 
-    rckpt = torch.load(snap / "eval" / "asl_citizen_recognizer_v2_k500" / "asl_citizen_recognizer.pt", map_location="cpu", weights_only=False)
-    vocab: list[str] = rckpt["vocab"]
+    def _norm_en(s: str) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s\?']", "", (s or "").lower())).strip()
 
-    # Build isolated prompts from Top-500 ASL-Citizen vocab (guaranteed recognizable by independent frozen Listener!)
-    iso_glosses = list(vocab)
-    rng.shuffle(iso_glosses)
-    iso_selected = iso_glosses[: min(n_isolated_prompts, len(iso_glosses))]
+    forbidden: set[str] = set()
+    forb_sets: list[set[str]] = []
+    for sp_dir in (snap / "how2sign" / "val_v2", snap / "how2sign" / "test_v2"):
+        for c in load_parquet_clips([str(sp_dir)]):
+            ns = _norm_en(c.get("english", ""))
+            if ns and ns not in forbidden:
+                forbidden.add(ns)
+                ts = set(ns.split())
+                if len(ts) >= 3:
+                    forb_sets.append(ts)
+    hp = snap / "eval" / "heldout_test_programs.jsonl"
+    if hp.exists():
+        for line in hp.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                ns = _norm_en(json.loads(line).get("english", ""))
+                if ns and ns not in forbidden:
+                    forbidden.add(ns)
+                    ts = set(ns.split())
+                    if len(ts) >= 3:
+                        forb_sets.append(ts)
+    inv_idx: dict[str, list[int]] = defaultdict(list)
+    for ei, ts in enumerate(forb_sets):
+        for w in ts:
+            inv_idx[w].append(ei)
 
-    # Build sentence prompts from Nebius train programs (upsampling NMM-rich sentences!)
-    prog_rows = [json.loads(l) for l in (snap / "glosses" / "nebius_asl_programs_train_10k.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    def _is_contaminated(en: str) -> bool:
+        ns = _norm_en(en)
+        if not ns or ns in forbidden:
+            return True
+        ts = set(ns.split())
+        if len(ts) < 3:
+            return False
+        cc: dict[int, int] = defaultdict(int)
+        for w in ts:
+            for ei in inv_idx.get(w, ()):
+                cc[ei] += 1
+        return any((inter / (len(ts) + len(forb_sets[ei]) - inter)) >= 0.75 for ei, inter in cc.items())
+
+    vocab_500: list[str] = torch.load(
+        snap / "eval" / "asl_citizen_recognizer_v2_k500" / "asl_citizen_recognizer.pt", map_location="cpu", weights_only=False
+    )["vocab"]
+    vocab_full: list[str] = torch.load(
+        snap / "eval" / "asl_citizen_recognizer_v3_k2731" / "asl_citizen_recognizer.pt", map_location="cpu", weights_only=False
+    )["vocab"]
+
+    # Isolated prompts: 60% Top-500 + 40% long-tail 501..2731 so GRPO sharpens full-lexicon motor precision
+    v500_set = set(vocab_500)
+    tail_glosses = [g for g in vocab_full if g not in v500_set]
+    rng.shuffle(vocab_500)
+    rng.shuffle(tail_glosses)
+    n_head = min(int(n_isolated_prompts * 0.60), len(vocab_500))
+    iso_selected = vocab_500[:n_head] + tail_glosses[: n_isolated_prompts - n_head]
+
+    # Sentence prompts from Nebius train programs (strictly deduped via exact + Jaccard>=0.75!)
+    prog_rows = [
+        json.loads(l)
+        for l in (snap / "glosses" / "nebius_asl_programs_train_10k.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+    prog_rows = [r for r in prog_rows if not _is_contaminated(r.get("english", ""))]
     nmm_rich = [r for r in prog_rows if r.get("stats", {}).get("nmm_spans")]
     nmm_neut = [r for r in prog_rows if not r.get("stats", {}).get("nmm_spans")]
     rng.shuffle(nmm_rich)
@@ -294,6 +363,38 @@ def generate_lewis_rollouts_vllm(
     n_rich = min(int(n_sentence_prompts * 0.50), len(nmm_rich))
     sent_selected = nmm_rich[:n_rich] + nmm_neut[: n_sentence_prompts - n_rich]
     rng.shuffle(sent_selected)
+
+    # Reverse Sign Reading prompts strictly from `asl_citizen/train` signers (0 val/test signers!)
+    rev_items: list[dict[str, Any]] = []
+    if n_reverse_prompts > 0:
+        fckpt = torch.load(snap / "tokenizer" / tokenizer_tag / "fsq_tokenizer.pt", map_location="cpu", weights_only=False)
+        fsq_cpu = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).eval()
+        fsq_cpu.load_state_dict(fckpt["state_dict"])
+        cit_train = load_parquet_clips(["/vol/asl_citizen/train"])
+        rng.shuffle(cit_train)
+        for c in cit_train:
+            g = normalize_gloss_key(c.get("gloss", ""))
+            if not g or len(c["xy"]) < 8 or len(c["xy"]) > 54:
+                continue
+            codes = fsq_cpu.encode_clip(c["xy"])
+            step_toks = fsq_cpu.codes_to_step_tokens(codes)
+            if len(step_toks) < 2:
+                continue
+            plan_str = extract_phonological_plan(c["xy"])["plan"]
+            rev_items.append(
+                {
+                    "kind": "reverse",
+                    "target_gloss": g,
+                    "clean_gloss": g,
+                    "target_plan": plan_str,
+                    "english": g.lower(),
+                    "ref_nmm_types": [],
+                    "prompt": prompt_reverse_read(f"<motion> {' '.join(step_toks)} </motion>"),
+                }
+            )
+            if len(rev_items) >= n_reverse_prompts:
+                break
+        del fsq_cpu, cit_train
 
     items: list[dict[str, Any]] = []
     for g in iso_selected:
@@ -319,6 +420,7 @@ def generate_lewis_rollouts_vllm(
                 "prompt": prompt_sentence_asl(r["english"]),
             }
         )
+    items.extend(rev_items)
 
     # Stage checkpoint to local NVMe so safetensors mmap never stalls on FUSE
     local_dir = Path("/tmp/sft_v2_model")
@@ -465,12 +567,31 @@ def score_lewis_and_push_grpo(
             scores.append(_score_one_listener(recog_full, xy, tid_full, len(vocab_full)))
         return float(np.mean(scores)) if scores else 0.0
 
+    import re as _re
+
+    _GLOSS_RE = _re.compile(r"<gloss>(.*?)</gloss>", _re.DOTALL | _re.IGNORECASE)
+    _PLAN_KV = _re.compile(r"(hands|hs|loc|mov|palm):([^\s\"<]+)")
+
     scored_groups: list[dict[str, Any]] = []
     iso_hits_top1 = iso_total = 0
 
     for rec in raw_rows:
         rewards = []
         for comp in rec["completions"]:
+            if rec["kind"] == "reverse":
+                # Pure ground-truth verifiable reward (zero recognizer needed, un-gameable!):
+                gm = _GLOSS_RE.search(comp or "")
+                pred_g = normalize_gloss_key(gm.group(1) if gm else (comp.strip().split()[0] if comp.strip() else ""))
+                true_g = normalize_gloss_key(rec["target_gloss"])
+                g_hit = 1.0 if (pred_g == true_g and bool(true_g)) else 0.0
+                tgt_kv = dict(_PLAN_KV.findall(rec.get("target_plan", "")))
+                prd_kv = dict(_PLAN_KV.findall(comp or ""))
+                p_acc = (sum(1 for k, v in tgt_kv.items() if prd_kv.get(k, "").lower() == v.lower()) / len(tgt_kv)) if tgt_kv else 0.0
+                fmt_ok = 1.0 if (gm is not None and "</plan>" in (comp or "").lower()) else 0.0
+                r = 0.75 * g_hit + 0.20 * p_acc + 0.05 * fmt_ok
+                rewards.append(round(float(np.clip(r, 0.0, 1.0)), 5))
+                continue
+
             entries, merged, syn = fsq.parse_interleaved_signs(comp)
             if syn["num_steps"] < 2:
                 rewards.append(0.02)
