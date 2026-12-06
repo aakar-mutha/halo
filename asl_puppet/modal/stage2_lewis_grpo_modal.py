@@ -184,6 +184,7 @@ def eval_intelligibility_modal(
     n_sentences: int = 100,
     n_reverse: int = 100,
     run_lookup_baseline: bool = False,
+    lookup_only: bool = False,
 ) -> dict[str, Any]:
     """Run un-gameable Sign-Intelligibility eval inside stock Halo 1.3.0 image and upload results."""
     from huggingface_hub import HfApi
@@ -219,6 +220,8 @@ def eval_intelligibility_modal(
     ]
     if run_lookup_baseline:
         cmd.append("--run-lookup-baseline")
+    if lookup_only:
+        cmd.append("--lookup-only")
     subprocess.run(cmd, check=True)
     summary = json.loads((out_dir / "intelligibility_summary.json").read_text(encoding="utf-8"))
     HfApi(token=_get_hf_token()).upload_folder(
@@ -506,32 +509,18 @@ def score_lewis_and_push_grpo(
                 lewis_mean = float(np.mean(per_sign_lewis)) if per_sign_lewis else 0.0
                 plan_mean = float(np.mean(per_sign_plan)) if per_sign_plan else 0.0
 
-                # Physical NMM verification on decoded full sentence
+                # Anti-gaming: STRICT `recall_len_top1` (with `extra_cap`) blind spotting against reference English content words.
+                # NOTE: Physical NMM (`nmm_phys`) removed from RL reward after real-human val_v2 ceiling diagnostic showed 0.014 excess
+                # (prevents RL from optimizing brow-jitter; White Circle v2 audits NMM grammar & tags semantically).
                 full_xy = fsq.decode_clip(merged)
-                nmm_sig = extract_facial_nmm(full_xy[:, SLICE_FACE])
-                ref_nmms = set(rec.get("ref_nmm_types", []))
-                nmm_phys = 1.0
-                if ref_nmms:
-                    checks = []
-                    if any("neg" in t for t in ref_nmms):
-                        checks.append(min(1.0, _headshake_score(nmm_sig["head_yaw"]) / 0.18))
-                    if any("yn-q" in t or "topic" in t for t in ref_nmms):
-                        br = float(np.percentile(nmm_sig["brow_raise"], 95) - np.percentile(nmm_sig["brow_raise"], 10))
-                        checks.append(min(1.0, br / 0.08))
-                    if any("wh-q" in t for t in ref_nmms):
-                        bf = float(np.percentile(nmm_sig["brow_furrow"], 95) - np.percentile(nmm_sig["brow_furrow"], 10))
-                        checks.append(min(1.0, bf / 0.04))
-                    nmm_phys = float(np.mean(checks)) if checks else 1.0
-
-                # Anti-gaming: STRICT `recall_len_top1` blind spotting against reference English content words (kills blended-pose AND sign-dropping!)
                 ref_content = extract_reference_content_glosses(rec["english"], {k: [v] for k, v in norm2i_full.items()})
-                spot_f1 = (
+                spot_score = (
                     blind_spot_sentence_f1(recog_full, vocab_full, full_xy, ref_content)["recall_len_top1"]
                     if ref_content
                     else lewis_mean
                 )
                 prog_score = 0.7 * ps["lexicon_grounding_rate"] + 0.3 * ps["wh_final_ok"]
-                r = 0.35 * spot_f1 + 0.25 * lewis_mean + 0.15 * prog_score + 0.10 * plan_mean + 0.10 * nmm_phys + 0.05 * clean_stop
+                r = 0.35 * spot_score + 0.30 * lewis_mean + 0.15 * prog_score + 0.15 * plan_mean + 0.05 * clean_stop
                 if "</interleaved_motion>" not in comp.lower():
                     r *= 0.45
                 rewards.append(round(float(np.clip(r, 0.0, 1.0)), 5))
@@ -682,6 +671,18 @@ def main(action: str = "sft") -> None:
                     model_path="mistralai/Ministral-3-8B-Instruct-2512-BF16",
                     tag="base_intel_v2",
                     run_lookup_baseline=True,
+                ),
+                indent=2,
+            ),
+            flush=True,
+        )
+    elif action == "lookup-baseline":
+        print(
+            json.dumps(
+                eval_intelligibility_modal.remote(
+                    model_path="word_lookup_1nn_baseline",
+                    tag="lookup_baseline_v5",
+                    lookup_only=True,
                 ),
                 indent=2,
             ),
