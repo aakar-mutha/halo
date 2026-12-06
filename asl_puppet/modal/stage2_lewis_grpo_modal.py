@@ -115,8 +115,7 @@ def _get_hf_token() -> str:
     volumes={"/mnt/halo": halo_vol},
     secrets=[hf_secret],
     timeout=6 * 3600,
-    nonpreemptible=True,
-    retries=modal.Retries(max_retries=3, initial_delay=15.0),
+    retries=modal.Retries(max_retries=5, initial_delay=15.0),
 )
 def run_stage1_v2_sft(
     num_train_epochs: float = 3.0,
@@ -172,7 +171,7 @@ def run_stage1_v2_sft(
     stop_evt = threading.Event()
 
     def _periodic_commit() -> None:
-        while not stop_evt.wait(600.0):
+        while not stop_evt.wait(300.0):
             try:
                 halo_vol.commit()
             except Exception:
