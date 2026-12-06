@@ -183,6 +183,7 @@ def eval_intelligibility_modal(
     n_isolated: int = 150,
     n_sentences: int = 100,
     n_reverse: int = 100,
+    run_lookup_baseline: bool = False,
 ) -> dict[str, Any]:
     """Run un-gameable Sign-Intelligibility eval inside stock Halo 1.3.0 image and upload results."""
     from huggingface_hub import HfApi
@@ -216,6 +217,8 @@ def eval_intelligibility_modal(
         "--output-dir",
         str(out_dir),
     ]
+    if run_lookup_baseline:
+        cmd.append("--run-lookup-baseline")
     subprocess.run(cmd, check=True)
     summary = json.loads((out_dir / "intelligibility_summary.json").read_text(encoding="utf-8"))
     HfApi(token=_get_hf_token()).upload_folder(
@@ -520,10 +523,10 @@ def score_lewis_and_push_grpo(
                         checks.append(min(1.0, bf / 0.04))
                     nmm_phys = float(np.mean(checks)) if checks else 1.0
 
-                # Anti-gaming: strictly bounded [0,1] blind spotting F1 against reference English content words!
+                # Anti-gaming: STRICT `f1_top1` blind spotting against reference English content words (kills blended-pose top-5 exploit!)
                 ref_content = extract_reference_content_glosses(rec["english"], {k: [v] for k, v in norm2i_full.items()})
                 spot_f1 = (
-                    blind_spot_sentence_f1(recog_full, vocab_full, full_xy, ref_content)["f1_top5"]
+                    blind_spot_sentence_f1(recog_full, vocab_full, full_xy, ref_content)["f1_top1"]
                     if ref_content
                     else lewis_mean
                 )
@@ -678,6 +681,7 @@ def main(action: str = "sft") -> None:
                 eval_intelligibility_modal.remote(
                     model_path="mistralai/Ministral-3-8B-Instruct-2512-BF16",
                     tag="base_intel_v2",
+                    run_lookup_baseline=True,
                 ),
                 indent=2,
             ),
