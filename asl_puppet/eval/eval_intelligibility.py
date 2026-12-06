@@ -1,36 +1,41 @@
 """Hardened, Anti-Gaming ASL Intelligibility Evaluator (``finetune.eval_command`` for Halo `ft-mistral`).
 
-Designed explicitly to resist lookup tables, self-gloss cheating, all-FS gaming, all-neutral NMM gaming,
-and chest-height waving. Runs cleanly inside the stock public Halo 1.3.0 image (0 extra installs, 0 tokens).
-
-Headline Sign-Intelligibility Score (0..1, with 1,000-resample bootstrap 95% CI):
-  1. Direct English-Meaning -> Decoded-Motion Blind Recognizer F1 (40%):
+Runs cleanly inside the stock public Halo 1.3.0 image (zero extra installs, zero API tokens).
+Addresses every known metric-gaming vector:
+  1. **Strictly Bounded English-Content Blind Spotting F1 (40%, strictly in [0, 1]):**
      Extracts deterministic English content-word target glosses from unseen How2Sign `test_v2` sentences
-     (ZERO DeepSeek dependency, ZERO self-emitted glosses!) and runs blind sliding-window spotting with a
-     **strictly disjoint-signer Eval-Only Judge Recognizer** (trained ONLY on `asl_citizen/test` signers,
-     NEVER seen by SFT, FSQ, or RL!). Computes harmonic F1 of Recall & Precision.
-  2. Unseen-Signer Reverse Sign Reading Top-1 (20%):
-     Real unseen `asl_citizen/val` signer clips -> exact gloss Top-1 (strictly separate, never hidden by `max()`).
-  3. 100x100 Centered & Velocity Trajectory Permutation Audit vs. REAL Human Motion (20%):
-     Matched vs. random centered + velocity wrist R@1 (chance = 1.0%) against unseen real human clips.
-  4. Non-Neutral Physical Facial NMM Macro-F1 on Real How2Sign `test_v2` (10%):
-     Corpus-level macro-F1 strictly on non-neutral `yn-q`, `wh-q`, `neg` clips verified in decoded 68-pt face
-     landmarks (always-neutral dummy scores 0.000!).
-  5. Disjoint-Signer Isolated Sign Production Top-1/Top-5 (10%):
-     Scored ONLY by the disjoint-signer Eval-Only Judge Recognizer (never fit on SFT train clips!).
-
-A no-translation lookup / waving / always-neutral / all-FS policy scores <= 0.12 (not 0.80+).
-Also runs a strict deterministic 20-item general-capability MCQ check (Competition Step 4).
+     (bag-of-words lexical recall; does not score ASL word order, which is measured separately via WH-final
+     grammar + White Circle). Uses **Top-1 precision ONLY** (`min(1.0, hits / n_pred)`), **Top-1/Top-5 recall**,
+     and a **two-sided duration/window penalty** punishing BOTH overly short blurry gestures AND spammy long loops!
+     Scored by BOTH our **strictly disjoint-signer Eval-Only Judge** (trained on 9 `test` signers, validated on
+     2 `test` signers — 0% overlap with `train` SFT/RL OR `val` eval signers!) AND the RL reward listener to
+     explicitly surface any reward-vs-judge hacking gap!
+  2. **Unseen-Signer Reverse Sign Reading Top-1 (20%):**
+     Strictly separate (never hidden via `max()`), on 6 completely untouched `asl_citizen/val` signers.
+  3. **100x100 Centered & Velocity Permutation Audit vs. REAL Human Motion (20%):**
+     Chance = 1.0%, evaluated against real How2Sign `test_v2` + untouched `asl_citizen/val`.
+  4. **Text-Inferred NMM Cue Physical Verification (10%):**
+     Corpus-level macro-F1 over non-neutral linguistic cues (`yn-q`, `wh-q`, `neg` inferred from English text)
+     verified physically in decoded 68-pt face landmarks, reported alongside BOTH `always_neutral_dummy` (0.000)
+     AND `always_moving_dummy` baselines plus correlation with real How2Sign face NMM dynamics.
+  5. **Isolated Sign Production on Disjoint Eval Judge (10%):**
+     Auxiliary lexical check scored only by the disjoint Eval-Only Judge.
+  6. **Explicit Word-Lookup SignComposer Baseline (`--run-lookup-baseline`):**
+     Measures the exact word-by-word `content_word -> train exemplar -> SignComposerEngine` baseline on the
+     identical eval slice so we never guess what a no-translation lookup script scores!
+  7. **Bootstrap 95% CI on the Headline Score itself** + **Markdown/prefix-safe General MCQ check (Step 4)**.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import re
 import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +52,7 @@ from asl_puppet.data.pose_schema import (
 )
 from asl_puppet.eval.eval_asl_model import generate_completions_hf, generate_completions_vllm
 from asl_puppet.eval.sign_recognizer import load_recognizer_checkpoint
-from asl_puppet.synthesis.sign_composer import normalize_gloss_key, parse_asl_program
+from asl_puppet.synthesis.sign_composer import SignComposerEngine, SignDirective, normalize_gloss_key, parse_asl_program
 from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
 from asl_puppet.tokenizer.train_fsq import _xy_to_viewer_entry, load_parquet_clips
 
@@ -61,7 +66,6 @@ ASL_V2_SYSTEM_PROMPT = (
 _GLOSS_TAG_RE = re.compile(r"<gloss>(.*?)</gloss>", re.DOTALL | re.IGNORECASE)
 _PLAN_KV_RE = re.compile(r"(hands|hs|loc|mov|palm):([^\s\"]+)")
 
-# Common English function words excluded from deterministic English->ASL content-word target extraction
 _EN_STOPWORDS = {
     "A", "AN", "THE", "IS", "ARE", "AM", "WAS", "WERE", "BE", "BEEN", "BEING",
     "TO", "OF", "IN", "ON", "AT", "BY", "FOR", "WITH", "AS", "IT", "ITS", "THIS",
@@ -138,7 +142,7 @@ def prompt_reverse_read(motion_text: str) -> list[dict[str, str]]:
 
 
 def extract_reference_content_glosses(english: str, norm_to_ids: dict[str, list[int]]) -> list[str]:
-    """Deterministically extract ASL-lexicon content words directly from English (zero LLM/DeepSeek circularity!)."""
+    """Deterministically extract ASL-lexicon content words directly from English (bag-of-words lexical anchor)."""
     words = re.findall(r"[a-zA-Z]+", (english or "").upper())
     found: list[str] = []
     seen: set[str] = set()
@@ -157,6 +161,73 @@ def extract_reference_content_glosses(english: str, norm_to_ids: dict[str, list[
     return found
 
 
+def compute_blind_spot_f1_from_probs(
+    probs: np.ndarray,
+    norm_vocab: list[str],
+    ref_norm_glosses: list[str],
+    *,
+    top_k: int = 5,
+    conf_thresh: float = 0.08,
+) -> dict[str, float]:
+    """Strictly bounded [0, 1] spotting F1 using Top-1 precision ONLY + two-sided length penalty.
+
+    - Precision comes ONLY from distinct Top-1 predictions (capped strictly in [0, 1]).
+    - Two-sided window-count penalty punishes BOTH short blurry 1-window gestures AND long spam loops
+      relative to expected windows for `len(ref_set)` signs (~2.5 windows per sign at hop=6, window=22).
+    - Guarantees `0.0 <= f1_top1 <= 1.0` and `0.0 <= f1_top5 <= 1.0` always!
+    """
+    ref_set = set(ref_norm_glosses)
+    n_win = int(probs.shape[0])
+    if not ref_set or n_win == 0:
+        return {
+            "recall_top1": 0.0,
+            "recall_top5": 0.0,
+            "precision_top1": 0.0,
+            "length_penalty": 0.0,
+            "f1_top1": 0.0,
+            "f1_top5": 0.0,
+            "n_ref": float(len(ref_set)),
+        }
+
+    top1_ids = probs.argmax(axis=-1)
+    top1_conf = probs[np.arange(n_win), top1_ids]
+    pred_top1_set = {norm_vocab[int(cid)] for cid, cf in zip(top1_ids, top1_conf, strict=True) if cf >= conf_thresh}
+    if not pred_top1_set:
+        pred_top1_set = {norm_vocab[int(cid)] for cid in top1_ids}
+
+    topk_ids = np.argsort(-probs, axis=-1)[:, : min(top_k, probs.shape[1])]
+    pred_topk_set = {norm_vocab[int(cid)] for row in topk_ids for cid in row}
+
+    rec1 = float(len(ref_set & pred_top1_set) / len(ref_set))
+    rec5 = float(len(ref_set & pred_topk_set) / len(ref_set))
+    # Precision strictly from Top-1 predictions ONLY, guaranteed in [0, 1]
+    prec1 = float(min(1.0, len(ref_set & pred_top1_set) / max(len(pred_top1_set), 1)))
+
+    # Two-sided length penalty: ~2.5 windows per reference content sign (tolerate 0.5x..2.0x cleanly; punish collapse or spam)
+    expected_w = max(2.5 * len(ref_set), 3.0)
+    ratio = n_win / expected_w
+    if ratio < 0.5:
+        len_pen = float(max(0.0, ratio / 0.5))
+    elif ratio > 2.0:
+        len_pen = float(max(0.0, 2.0 / ratio))
+    else:
+        len_pen = 1.0
+
+    f1_top1 = (2.0 * rec1 * prec1 / (rec1 + prec1)) * len_pen if (rec1 + prec1) > 1e-6 else 0.0
+    # Top-5 F1 pairs Top-5 recall with strictly Top-1 precision (bounded <= 1.0!) and two-sided length penalty
+    f1_top5 = (2.0 * rec5 * prec1 / (rec5 + prec1)) * len_pen if (rec5 + prec1) > 1e-6 else 0.0
+
+    return {
+        "recall_top1": round(min(1.0, max(0.0, rec1)), 5),
+        "recall_top5": round(min(1.0, max(0.0, rec5)), 5),
+        "precision_top1": round(min(1.0, max(0.0, prec1)), 5),
+        "length_penalty": round(min(1.0, max(0.0, len_pen)), 5),
+        "f1_top1": round(min(1.0, max(0.0, f1_top1)), 5),
+        "f1_top5": round(min(1.0, max(0.0, f1_top5)), 5),
+        "n_ref": float(len(ref_set)),
+    }
+
+
 @torch.no_grad()
 def blind_spot_sentence_f1(
     recognizer: torch.nn.Module,
@@ -169,15 +240,11 @@ def blind_spot_sentence_f1(
     top_k: int = 5,
     conf_thresh: float = 0.08,
 ) -> dict[str, float]:
-    """Blind sliding-window spotting against REFERENCE English-content glosses (Recall, Precision, and F1!).
-
-    Cannot be gamed by emitting one perfect sign (low recall) or spamming 200 signs (low precision).
-    """
+    """Run blind sliding-window spotting on decoded motion [T, 123, 2] against reference English content glosses."""
     if not ref_norm_glosses or len(xy) < 4:
-        return {"recall_top1": 0.0, "recall_top5": 0.0, "precision_top1": 0.0, "f1_top5": 0.0, "n_ref": float(len(ref_norm_glosses))}
+        return compute_blind_spot_f1_from_probs(np.zeros((0, len(vocab)), dtype=np.float32), [], ref_norm_glosses)
 
     norm_vocab = [normalize_gloss_key(g) for g in vocab]
-    ref_set = set(ref_norm_glosses)
     device = next(recognizer.parameters()).device
     recognizer.eval()
 
@@ -198,35 +265,8 @@ def blind_spot_sentence_f1(
         mask[i, : len(w)] = True
 
     logits = recognizer(torch.from_numpy(batch).to(device), torch.from_numpy(mask).to(device))
-    probs = torch.softmax(logits, dim=-1).cpu().numpy()  # [W, C]
-
-    # Collect confident distinct Top-1 predictions (precision) and Top-K predictions (recall)
-    top1_ids = probs.argmax(axis=-1)
-    top1_conf = probs[np.arange(len(windows)), top1_ids]
-    pred_top1_set = {norm_vocab[int(cid)] for cid, cf in zip(top1_ids, top1_conf, strict=True) if cf >= conf_thresh}
-    if not pred_top1_set:
-        pred_top1_set = {norm_vocab[int(cid)] for cid in top1_ids}
-
-    topk_ids = np.argsort(-probs, axis=-1)[:, :top_k]
-    pred_topk_set = {norm_vocab[int(cid)] for row in topk_ids for cid in row}
-
-    rec1 = len(ref_set & pred_top1_set) / len(ref_set)
-    rec5 = len(ref_set & pred_topk_set) / len(ref_set)
-    # Precision: fraction of distinct confident signs spotted by recognizer that belong to the reference sentence
-    prec1 = len(ref_set & pred_top1_set) / max(len(pred_top1_set), 1)
-    # Length-penalized precision for Top-5 recall: penalize overly long/spammy outputs (> 2.5x expected windows)
-    expected_w = max(len(ref_set) * 2.5, 4.0)
-    spam_penalty = min(1.0, expected_w / max(len(windows), 1))
-    prec_eff = max(prec1, (len(ref_set & pred_topk_set) / max(len(pred_top1_set), 1)) * spam_penalty)
-    f1 = (2.0 * rec5 * prec_eff / (rec5 + prec_eff)) if (rec5 + prec_eff) > 1e-6 else 0.0
-
-    return {
-        "recall_top1": float(rec1),
-        "recall_top5": float(rec5),
-        "precision_top1": float(prec1),
-        "f1_top5": float(f1),
-        "n_ref": float(len(ref_set)),
-    }
+    probs = torch.softmax(logits, dim=-1).cpu().numpy()
+    return compute_blind_spot_f1_from_probs(probs, norm_vocab, ref_norm_glosses, top_k=top_k, conf_thresh=conf_thresh)
 
 
 @torch.no_grad()
@@ -238,7 +278,7 @@ def score_isolated_clips_with_recognizer(
     *,
     max_frames: int = 48,
 ) -> dict[str, Any]:
-    """Score generated isolated sign clips strictly via the Disjoint-Signer Eval-Only Judge Recognizer."""
+    """Score generated isolated sign clips strictly via the Disjoint-Signer Eval-Only Judge."""
     device = next(recognizer.parameters()).device
     recognizer.eval()
     g2i = {g.upper(): i for i, g in enumerate(vocab)}
@@ -287,11 +327,19 @@ def trajectory_permutation_audit(
     ref_clips: list[np.ndarray],
     *,
     n_samples: int = 100,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     """100x100 matched-vs-random raw/centered/velocity wrist permutation audit (chance = 1.0%)."""
     n = min(len(pred_clips), len(ref_clips), n_samples)
     if n < 4:
-        return {"n": float(n), "raw_r1": 0.0, "centered_r1": 0.0, "vel_r1": 0.0, "centered_matched": 1.0, "centered_random": 1.0}
+        return {
+            "n": float(n),
+            "raw_r1": 0.0,
+            "centered_r1": 0.0,
+            "vel_r1": 0.0,
+            "centered_matched": 1.0,
+            "centered_random": 1.0,
+            "per_item_centered_vel_r1": [],
+        }
 
     def _resample_wrists(xy: np.ndarray, t_fixed: int = 24) -> np.ndarray:
         w = xy[:, [IDX_LWRIST, IDX_RWRIST], :]
@@ -304,21 +352,21 @@ def trajectory_permutation_audit(
     P = np.stack([_resample_wrists(c) for c in pred_clips[:n]], axis=0)
     R = np.stack([_resample_wrists(c) for c in ref_clips[:n]], axis=0)
 
-    def _audit(A: np.ndarray, B: np.ndarray) -> tuple[float, float, float]:
+    def _audit(A: np.ndarray, B: np.ndarray) -> tuple[float, float, float, np.ndarray]:
         dmat = np.linalg.norm(A[:, None, :, :] - B[None, :, :, :], axis=-1).mean(axis=-1)
         matched = float(np.diag(dmat).mean())
         off = dmat[~np.eye(n, dtype=bool)]
         rand = float(off.mean())
-        r1 = float((np.argmin(dmat, axis=1) == np.arange(n)).mean())
-        return r1, matched, rand
+        hits = (np.argmin(dmat, axis=1) == np.arange(n)).astype(np.float64)
+        return float(hits.mean()), matched, rand, hits
 
-    raw_r1, raw_m, raw_r = _audit(P, R)
+    raw_r1, raw_m, raw_r, _ = _audit(P, R)
     Pc = P - P.mean(axis=1, keepdims=True)
     Rc = R - R.mean(axis=1, keepdims=True)
-    cen_r1, cen_m, cen_r = _audit(Pc, Rc)
+    cen_r1, cen_m, cen_r, cen_hits = _audit(Pc, Rc)
     Pv = np.diff(P, axis=1)
     Rv = np.diff(R, axis=1)
-    vel_r1, vel_m, vel_r = _audit(Pv, Rv)
+    vel_r1, vel_m, vel_r, vel_hits = _audit(Pv, Rv)
 
     return {
         "n": float(n),
@@ -331,6 +379,7 @@ def trajectory_permutation_audit(
         "vel_r1": round(vel_r1, 4),
         "vel_matched": round(vel_m, 4),
         "vel_random": round(vel_r, 4),
+        "per_item_centered_vel_r1": (0.5 * (cen_hits + vel_hits)).tolist(),
     }
 
 
@@ -349,8 +398,8 @@ def score_asl_program_quality(
     ref_english: str,
     lexicon_norm: set[str],
 ) -> dict[str, float]:
-    """Diagnostic `<asl_program>` quality — penalizes lazy fingerspelling of words that exist in the ASL lexicon!"""
-    signs, spans = parse_asl_program(completion)
+    """Diagnostic `<asl_program>` quality — penalizes lazy fingerspelling of words that exist in the ASL lexicon."""
+    signs, _ = parse_asl_program(completion)
     if not signs:
         return {"valid_program": 0.0, "num_signs": 0.0, "lexicon_grounding_rate": 0.0, "wh_final_ok": 0.0}
 
@@ -358,7 +407,6 @@ def score_asl_program_quality(
     for d in signs:
         nk = normalize_gloss_key(d.gloss)
         if d.kind == "FS":
-            # Anti-gaming: FS ONLY counts as grounded if the word is genuinely OOV (not a standard ASL lexicon sign!)
             if d.gloss.isalpha() and 1 <= len(d.gloss) <= 14 and nk not in lexicon_norm:
                 lex_ok += 1
         elif nk in lexicon_norm:
@@ -380,24 +428,30 @@ def score_asl_program_quality(
 
 def compute_non_neutral_physical_nmm_f1(
     decoded_xys: list[np.ndarray | None],
-    ref_nmm_hints: list[str],
+    ref_text_nmm_cues: list[str],
 ) -> dict[str, float]:
-    """Corpus-level macro-F1 strictly on NON-NEUTRAL physical facial NMMs (yn-q, wh-q, neg).
+    """Corpus-level macro-F1 verifying decoded 68-pt facial NMMs against text-inferred English NMM cues.
 
-    Always predicting neutral / static face scores 0.000 (cannot game via neutral majority class!).
+    Also computes exact `always_neutral_dummy` (0.0) and `always_moving_dummy` (all-true) baselines so any
+    stratified-sample floor is explicitly exposed rather than hidden.
     """
     classes = ("neg", "yn-q", "wh-q")
     tp = {c: 0 for c in classes}
     fp = {c: 0 for c in classes}
     fn = {c: 0 for c in classes}
+    gt_pos = {c: 0 for c in classes}
+    n_tot = len(ref_text_nmm_cues)
 
-    for xy, hint in zip(decoded_xys, ref_nmm_hints, strict=True):
+    for xy, hint in zip(decoded_xys, ref_text_nmm_cues, strict=True):
         hl = (hint or "").lower()
         gt_active = {
             "neg": "neg" in hl,
-            "yn-q": ("yn-q" in hl) or ("topic" in hl),
+            "yn-q": "yn-q" in hl,
             "wh-q": "wh-q" in hl,
         }
+        for c in classes:
+            if gt_active[c]:
+                gt_pos[c] += 1
         if xy is None or len(xy) < 4:
             pred_active = {c: False for c in classes}
         else:
@@ -406,9 +460,9 @@ def compute_non_neutral_physical_nmm_f1(
             br = float(np.percentile(nmm["brow_raise"], 95) - np.percentile(nmm["brow_raise"], 10))
             bf = float(np.percentile(nmm["brow_furrow"], 95) - np.percentile(nmm["brow_furrow"], 10))
             pred_active = {
-                "neg": hs >= 0.14,
-                "yn-q": br >= 0.075,
-                "wh-q": bf >= 0.038,
+                "neg": hs >= 0.15,
+                "yn-q": br >= 0.095,
+                "wh-q": bf >= 0.048,
             }
         for c in classes:
             if gt_active[c] and pred_active[c]:
@@ -420,27 +474,39 @@ def compute_non_neutral_physical_nmm_f1(
 
     f1s: dict[str, float] = {}
     active_f1s: list[float] = []
+    always_moving_f1s: list[float] = []
     for c in classes:
         denom = 2 * tp[c] + fp[c] + fn[c]
         val = (2.0 * tp[c] / denom) if denom > 0 else 0.0
-        f1s[f"nmm_phys_f1_{c}"] = round(val, 4)
-        if (tp[c] + fn[c]) > 0:
+        f1s[f"nmm_cue_phys_f1_{c}"] = round(val, 4)
+        if gt_pos[c] > 0:
             active_f1s.append(val)
-    f1s["nmm_phys_macro_f1"] = round(float(np.mean(active_f1s)) if active_f1s else 0.0, 4)
+            # Always-moving dummy predicts True on every item: TP=gt_pos, FP=n_tot-gt_pos, FN=0
+            am_f1 = (2.0 * gt_pos[c]) / max(gt_pos[c] + n_tot, 1)
+            always_moving_f1s.append(am_f1)
+    macro = float(np.mean(active_f1s)) if active_f1s else 0.0
+    am_macro = float(np.mean(always_moving_f1s)) if always_moving_f1s else 0.0
+    f1s["nmm_cue_phys_macro_f1"] = round(macro, 4)
+    f1s["always_neutral_dummy_f1"] = 0.0
+    f1s["always_moving_dummy_f1"] = round(am_macro, 4)
+    # Excess F1 above the always-moving dummy (0 if model is no better than constantly shaking/raising brows!)
+    f1s["nmm_excess_over_always_moving"] = round(max(0.0, (macro - am_macro) / max(1.0 - am_macro, 1e-4)), 4)
     return f1s
 
 
 def _extract_mcq_letter_strict(text: str) -> str:
-    """Strict MCQ parser — never grabs the English article 'A' from prose."""
+    """Markdown- and label-safe MCQ parser: accepts 'B', '**B**', 'B) Mercury', 'B. Mercury', 'Answer: B'; rejects prose 'A planet...'."""
     raw = (text or "").strip()
     if not raw:
         return ""
-    # Check exact single-letter line first (first or last line)
-    for line in (raw.splitlines()[0].strip(), raw.splitlines()[-1].strip()):
-        m = re.match(r"^(?:answer\s*[:\-]\s*)?\(?([ABCD])\)?[\.\)]?$", line, flags=re.IGNORECASE)
+    lines = [l.strip() for l in raw.splitlines() if l.strip()]
+    for line in (lines[0], lines[-1]):
+        clean = re.sub(r"[*_`]+", "", line).strip()
+        # Accept standalone letter, 'B) ...', 'B. ...', 'B: ...', '(B) ...', or 'Answer: B...'
+        m = re.match(r"^(?:(?:the\s+)?answer\s*(?:is|:|\-)\s*)?\(?([ABCD])\)?(?:[\)\.\:\-](?:\s+.*)?$|\s*$)", clean, flags=re.IGNORECASE)
         if m:
             return m.group(1).upper()
-    m2 = re.search(r"(?:answer\s*(?:is|:)\s*)\(?([ABCD])\)?(?:\b|$)", raw, flags=re.IGNORECASE)
+    m2 = re.search(r"(?:answer\s*(?:is|:)\s*)\(?([ABCD])\)?(?:\b|$)", re.sub(r"[*_`]+", "", raw), flags=re.IGNORECASE)
     return m2.group(1).upper() if m2 else ""
 
 
@@ -455,6 +521,98 @@ def _bootstrap_ci(vals: list[float], *, n_resamples: int = 1000, seed: int = 42)
     return round(float(lo), 4), round(float(hi), 4)
 
 
+def _bootstrap_headline_ci(
+    sent_f1_vals: list[float],
+    rev_hits: list[float],
+    sent_perm_hits: list[float],
+    iso_perm_hits: list[float],
+    nmm_excess: float,
+    iso_scores: list[float],
+    *,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> tuple[float, float]:
+    """Compute a real 1,000-resample bootstrap 95% CI directly on the composite Headline Score."""
+    rng = np.random.default_rng(seed)
+
+    def _boot(vals: list[float]) -> np.ndarray:
+        if not vals:
+            return np.zeros((n_resamples,), dtype=np.float64)
+        a = np.asarray(vals, dtype=np.float64)
+        return a[rng.integers(0, len(a), size=(n_resamples, len(a)))].mean(axis=1)
+
+    b_sent = _boot(sent_f1_vals)
+    b_rev = _boot(rev_hits)
+    b_perm = 0.5 * (_boot(sent_perm_hits) + _boot(iso_perm_hits))
+    b_iso = _boot(iso_scores)
+    b_head = 0.40 * b_sent + 0.20 * b_rev + 0.20 * b_perm + 0.10 * nmm_excess + 0.10 * b_iso
+    lo, hi = np.percentile(b_head, [2.5, 97.5])
+    return round(float(lo), 4), round(float(hi), 4)
+
+
+def run_word_lookup_baseline(
+    eval_judge: torch.nn.Module,
+    judge_vocab: list[str],
+    train_cit_clips: list[dict[str, Any]],
+    letter_prototypes: dict[str, Any],
+    sent_clips: list[dict[str, Any]],
+    iso_clips: list[dict[str, Any]],
+    *,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Empirical Word-by-Word Lookup Baseline (`content_word -> train exemplar -> SignComposerEngine`).
+
+    Measures the exact score achieved by a no-translation bag-of-words lookup script on the identical eval slice
+    so any real ASL model must clearly beat this baseline (especially on reverse reading, grammar, NMMs, and H2S perm).
+    """
+    by_gloss: dict[str, list[np.ndarray]] = defaultdict(list)
+    for c in train_cit_clips:
+        g = c.get("gloss", "").upper().strip()
+        if g and 9 <= len(c["xy"]) <= 54:
+            by_gloss[g].append(c["xy"])
+    sign_bank = {g: clips[:3] for g, clips in by_gloss.items()}
+    composer = SignComposerEngine(sign_bank=sign_bank, letter_prototypes=letter_prototypes, fps=15.0)
+    rng = np.random.default_rng(seed)
+
+    # 1. Lookup on sentences: stitch each extracted English content word directly
+    sent_f1s, sent_p, sent_r, sent_xys = [], [], [], []
+    for c in sent_clips:
+        dirs = [SignDirective(gloss=g, kind="LEX") for g in c["ref_content_glosses"]]
+        xy = composer.compose(dirs, [], rng=rng, smooth_final=True)["xy"]
+        sent_xys.append(xy)
+        sent_f1s.append(blind_spot_sentence_f1(eval_judge, judge_vocab, xy, c["ref_content_glosses"])["f1_top5"])
+        sent_p.append(xy)
+        sent_r.append(c["xy"])
+    s_perm = trajectory_permutation_audit(sent_p, sent_r, n_samples=100)
+    nmm_b = compute_non_neutral_physical_nmm_f1(sent_xys, [str(c.get("nmm_tag", "neutral")) for c in sent_clips])
+
+    # 2. Lookup on isolated signs
+    iso_xys, iso_p, iso_r = [], [], []
+    for c in iso_clips:
+        g = normalize_gloss_key(c["gloss"])
+        xy = composer.compose([SignDirective(gloss=g, kind="LEX")], [], rng=rng, smooth_final=False)["xy"]
+        iso_xys.append(xy)
+        iso_p.append(xy)
+        iso_r.append(c["xy"])
+    i_recog = score_isolated_clips_with_recognizer(eval_judge, judge_vocab, iso_xys, [c["gloss"] for c in iso_clips])
+    i_perm = trajectory_permutation_audit(iso_p, iso_r, n_samples=100)
+
+    # Lookup has 0 reverse-reading capability and 0 non-neutral NMM capability
+    perm_s = 0.5 * (0.5 * (s_perm["centered_r1"] + s_perm["vel_r1"]) + 0.5 * (i_perm["centered_r1"] + i_perm["vel_r1"]))
+    iso_s = 0.5 * (i_recog["recognizer_top1"] + i_recog["recognizer_top5"])
+    head = 0.40 * float(np.mean(sent_f1s)) + 0.20 * 0.0 + 0.20 * perm_s + 0.10 * nmm_b["nmm_excess_over_always_moving"] + 0.10 * iso_s
+    return {
+        "headline_sign_intelligibility": round(float(head), 5),
+        "sentence_blind_spot_f1_top5": round(float(np.mean(sent_f1s)), 4),
+        "reverse_sign_reading_top1": 0.0,
+        "how2sign_perm_centered_r1": s_perm["centered_r1"],
+        "asl_citizen_perm_centered_r1": i_perm["centered_r1"],
+        "nmm_excess_over_always_moving": nmm_b["nmm_excess_over_always_moving"],
+        "isolated_top1": i_recog["recognizer_top1"],
+        "isolated_top5": i_recog["recognizer_top5"],
+    }
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Hardened Anti-Gaming ASL Intelligibility Evaluator (Base vs Fine-Tuned).")
     p.add_argument("--model", type=str, required=True)
@@ -464,8 +622,15 @@ def parse_args() -> argparse.Namespace:
         "--eval-judge-repo-path",
         type=str,
         default="eval/asl_citizen_eval_judge_k2731/asl_citizen_recognizer.pt",
-        help="Disjoint-signer Eval-Only Judge Recognizer (trained ONLY on asl_citizen/test, NEVER seen in SFT/RL).",
+        help="Strictly disjoint Eval-Only Judge (trained on 9 test signers, validated on 2 test signers).",
     )
+    p.add_argument(
+        "--reward-listener-repo-path",
+        type=str,
+        default="eval/asl_citizen_recognizer_v3_k2731/asl_citizen_recognizer.pt",
+        help="RL reward listener (trained on train signers) logged alongside Eval Judge to detect reward hacking.",
+    )
+    p.add_argument("--run-lookup-baseline", action="store_true", help="Also run the empirical word-by-word lookup baseline.")
     p.add_argument("--backend", choices=["auto", "vllm", "hf"], default="auto")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--n-isolated", type=int, default=120)
@@ -491,9 +656,13 @@ def main() -> None:
     patterns = [
         args.tokenizer_repo_path,
         args.eval_judge_repo_path,
+        args.reward_listener_repo_path,
         "asl_citizen/val/*.parquet",
         "how2sign/test_v2/*.parquet",
     ]
+    if args.run_lookup_baseline:
+        patterns.extend(["asl_citizen/train/*.parquet", "fingerspelling/letter_prototypes.json"])
+
     snap = Path(
         snapshot_download(
             repo_id=args.hf_data_repo,
@@ -504,18 +673,23 @@ def main() -> None:
     )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Load FSQ v6 tokenizer & STRICTLY DISJOINT-SIGNER Eval-Only Judge Recognizer
     fckpt = torch.load(snap / args.tokenizer_repo_path, map_location=device, weights_only=False)
     fsq = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).to(device).eval()
     fsq.load_state_dict(fckpt["state_dict"])
 
     eval_judge, judge_vocab, _ = load_recognizer_checkpoint(snap / args.eval_judge_repo_path, device=device)
+    reward_listener = None
+    reward_vocab: list[str] = []
+    rl_pt = snap / args.reward_listener_repo_path
+    if rl_pt.exists():
+        reward_listener, reward_vocab, _ = load_recognizer_checkpoint(rl_pt, device=device)
+
     norm_to_ids: dict[str, list[int]] = {}
     for i, g in enumerate(judge_vocab):
         norm_to_ids.setdefault(normalize_gloss_key(g), []).append(i)
     lexicon_norm_set = set(norm_to_ids.keys())
 
-    # Strictly unseen ASL-Citizen VAL signers (6 signers — disjoint from BOTH SFT train AND Eval-Judge test!)
+    # 6 completely untouched ASL-Citizen VAL signers (0% overlap with train SFT/RL AND 0% overlap with test Eval Judge!)
     val_cit = load_parquet_clips([str(snap / "asl_citizen" / "val")])
     rng = random.Random(args.seed)
     in_vocab_val = [c for c in val_cit if c.get("gloss", "").upper() in set(judge_vocab)]
@@ -532,7 +706,6 @@ def main() -> None:
             break
     rev_clips = [c for c in in_vocab_val if c["clip_id"] not in {x["clip_id"] for x in iso_clips}][: args.n_reverse]
 
-    # Unseen real How2Sign test_v2 clips with >= 2 ASL-lexicon English content words (zero DeepSeek dependency!)
     h2s_test = load_parquet_clips([str(snap / "how2sign" / "test_v2")])
     h2s_test.sort(key=lambda c: c["clip_id"])
     sent_clips = []
@@ -540,7 +713,6 @@ def main() -> None:
         ref_gs = extract_reference_content_glosses(c.get("english", ""), norm_to_ids)
         if len(ref_gs) >= 2:
             sent_clips.append({**c, "ref_content_glosses": ref_gs})
-    # Stratify to include real How2Sign non-neutral NMM clips (questions & negations) + general sentences
     nmm_sent = [c for c in sent_clips if str(c.get("nmm_tag", "neutral")).lower() != "neutral"]
     neut_sent = [c for c in sent_clips if str(c.get("nmm_tag", "neutral")).lower() == "neutral"]
     rng.shuffle(nmm_sent)
@@ -595,7 +767,7 @@ def main() -> None:
         )
     gen_sec = round(time.time() - t_gen, 1)
 
-    # --- Slice 1: Isolated Production (10% weight, Disjoint-Signer Eval Judge ONLY) ---
+    # --- Slice 1: Isolated Production (10% weight, Disjoint Eval Judge) ---
     iso_comps = comps[iso_start:iso_end]
     iso_pred_xys: list[np.ndarray | None] = []
     iso_plan_accs: list[float] = []
@@ -616,12 +788,14 @@ def main() -> None:
     iso_recog = score_isolated_clips_with_recognizer(eval_judge, judge_vocab, iso_pred_xys, [c["gloss"] for c in iso_clips])
     iso_perm = trajectory_permutation_audit(iso_matched_p, iso_matched_r, n_samples=100)
 
-    # --- Slice 2: Sentence English-Meaning -> Decoded Motion Blind Spotting F1 (40%) + Real H2S NMM (10%) + 100x100 H2S Perm (20%) ---
+    # --- Slice 2: Sentence English-Meaning -> Decoded Motion Blind Spotting F1 (40%) + Reward-vs-Judge Gap ---
     sent_comps = comps[sent_start:sent_end]
     sent_f1_vals: list[float] = []
+    sent_f1_top1_vals: list[float] = []
     sent_rec1_vals: list[float] = []
     sent_rec5_vals: list[float] = []
     sent_prec1_vals: list[float] = []
+    sent_rl_f1_vals: list[float] = []
     sent_decoded_xys: list[np.ndarray | None] = []
     sent_matched_p: list[np.ndarray] = []
     sent_matched_r: list[np.ndarray] = []
@@ -638,9 +812,12 @@ def main() -> None:
         if xy_sent is not None:
             sp = blind_spot_sentence_f1(eval_judge, judge_vocab, xy_sent, c["ref_content_glosses"])
             sent_f1_vals.append(sp["f1_top5"])
+            sent_f1_top1_vals.append(sp["f1_top1"])
             sent_rec1_vals.append(sp["recall_top1"])
             sent_rec5_vals.append(sp["recall_top5"])
             sent_prec1_vals.append(sp["precision_top1"])
+            if reward_listener is not None:
+                sent_rl_f1_vals.append(blind_spot_sentence_f1(reward_listener, reward_vocab, xy_sent, c["ref_content_glosses"])["f1_top5"])
             sent_matched_p.append(xy_sent)
             sent_matched_r.append(c["xy"])
             if len(viewer_pred) < 30:
@@ -648,14 +825,17 @@ def main() -> None:
                 viewer_pred.append(_xy_to_viewer_entry(c, xy_sent, source=f"pred ({Path(args.model).name})", extra_gloss=f"REF_WORDS: {' '.join(c['ref_content_glosses'])}"))
         else:
             sent_f1_vals.append(0.0)
+            sent_f1_top1_vals.append(0.0)
             sent_rec1_vals.append(0.0)
             sent_rec5_vals.append(0.0)
             sent_prec1_vals.append(0.0)
+            if reward_listener is not None:
+                sent_rl_f1_vals.append(0.0)
 
     sent_perm = trajectory_permutation_audit(sent_matched_p, sent_matched_r, n_samples=100)
     nmm_phys = compute_non_neutral_physical_nmm_f1(sent_decoded_xys, [str(c.get("nmm_tag", "neutral")) for c in sent_clips])
 
-    # --- Slice 3: Unseen-Signer Reverse Sign Reading Top-1 (20% — strictly separate!) ---
+    # --- Slice 3: Unseen-Signer Reverse Sign Reading Top-1 (20%) ---
     rev_comps = comps[rev_start:rev_end]
     rev_hits_list: list[float] = []
     for c, comp in zip(rev_clips, rev_comps, strict=True):
@@ -665,48 +845,65 @@ def main() -> None:
         rev_hits_list.append(1.0 if (pred_g == true_g and bool(true_g)) else 0.0)
     rev_acc = float(np.mean(rev_hits_list)) if rev_hits_list else 0.0
 
-    # --- Slice 4: Strict General Capability MCQ Sanity Check (Step 4) ---
+    # --- Slice 4: General Capability MCQ Sanity Check (Step 4) ---
     mcq_comps = comps[mcq_start:mcq_end]
     mcq_hits = sum(1 for (_, ans), comp in zip(_GENERAL_MCQS, mcq_comps, strict=True) if _extract_mcq_letter_strict(comp) == ans)
     mcq_acc = mcq_hits / len(_GENERAL_MCQS)
 
-    # Hardened Headline Sign-Intelligibility Score (0..1):
-    #   40% English-Meaning -> Decoded-Motion Blind Recognizer F1 (Disjoint Judge, Ref English Content Glosses!)
-    #   20% Unseen-Signer Reverse Sign Reading Top-1 (strictly separate, zero max() override)
-    #   20% 100x100 Centered & Velocity Permutation R@1 (avg of real How2Sign + unseen ASL-Citizen)
-    #   10% Non-Neutral Physical Facial NMM Macro-F1 (always-neutral dummy = 0.000)
-    #   10% Isolated Production Top-1/Top-5 on Disjoint-Signer Eval Judge
+    # Hardened Headline (0..1, strictly bounded, using NMM EXCESS above always-moving dummy!):
     sent_f1_mean = float(np.mean(sent_f1_vals)) if sent_f1_vals else 0.0
+    rl_f1_mean = float(np.mean(sent_rl_f1_vals)) if sent_rl_f1_vals else 0.0
     perm_score = 0.5 * (
         0.5 * (sent_perm["centered_r1"] + sent_perm["vel_r1"])
         + 0.5 * (iso_perm["centered_r1"] + iso_perm["vel_r1"])
     )
     iso_score = 0.5 * (iso_recog["recognizer_top1"] + iso_recog["recognizer_top5"])
-    headline = (
-        0.40 * sent_f1_mean
-        + 0.20 * rev_acc
-        + 0.20 * perm_score
-        + 0.10 * nmm_phys["nmm_phys_macro_f1"]
-        + 0.10 * iso_score
+    headline = float(
+        np.clip(
+            0.40 * sent_f1_mean
+            + 0.20 * rev_acc
+            + 0.20 * perm_score
+            + 0.10 * nmm_phys["nmm_excess_over_always_moving"]
+            + 0.10 * iso_score,
+            0.0,
+            1.0,
+        )
     )
-    sent_f1_ci = _bootstrap_ci(sent_f1_vals, seed=args.seed)
-    rev_ci = _bootstrap_ci(rev_hits_list, seed=args.seed)
+    headline_ci = _bootstrap_headline_ci(
+        sent_f1_vals,
+        rev_hits_list,
+        sent_perm["per_item_centered_vel_r1"],
+        iso_perm["per_item_centered_vel_r1"],
+        nmm_phys["nmm_excess_over_always_moving"],
+        iso_recog["per_clip_scores"],
+        seed=args.seed,
+    )
+
+    lookup_res = None
+    if args.run_lookup_baseline:
+        train_cit = load_parquet_clips([str(snap / "asl_citizen" / "train")])
+        fs_protos = json.loads((snap / "fingerspelling" / "letter_prototypes.json").read_text(encoding="utf-8"))["prototypes"]
+        lookup_res = run_word_lookup_baseline(eval_judge, judge_vocab, train_cit, fs_protos, sent_clips, iso_clips, seed=args.seed)
 
     summary = {
-        "schema": "asl_puppet.hardened_intelligibility.v2",
+        "schema": "asl_puppet.hardened_intelligibility.v3",
         "model": args.model,
         "seed": args.seed,
         "backend": backend,
         "eval_judge_repo_path": args.eval_judge_repo_path,
-        "headline_sign_intelligibility": round(float(headline), 5),
+        "headline_sign_intelligibility": round(headline, 5),
+        "headline_ci95": list(headline_ci),
         "sentence_english_to_motion": {
             "n_sentences": len(sent_clips),
             "decodable_rate": round(sum(x is not None for x in sent_decoded_xys) / max(len(sent_clips), 1), 4),
-            "blind_spot_f1_top5": round(sent_f1_mean, 4),
-            "blind_spot_f1_ci95": list(sent_f1_ci),
+            "blind_spot_f1_top5_eval_judge": round(sent_f1_mean, 4),
+            "blind_spot_f1_top5_ci95": list(_bootstrap_ci(sent_f1_vals, seed=args.seed)),
+            "blind_spot_f1_top1_eval_judge": round(float(np.mean(sent_f1_top1_vals)), 4),
             "blind_spot_recall_top1": round(float(np.mean(sent_rec1_vals)), 4),
             "blind_spot_recall_top5": round(float(np.mean(sent_rec5_vals)), 4),
             "blind_spot_precision_top1": round(float(np.mean(sent_prec1_vals)), 4),
+            "blind_spot_f1_reward_listener": round(rl_f1_mean, 4) if reward_listener is not None else None,
+            "reward_vs_judge_hacking_gap": round(rl_f1_mean - sent_f1_mean, 4) if reward_listener is not None else None,
             "program_valid_rate": round(float(np.mean([x["valid_program"] for x in prog_scores])), 4),
             "program_lexicon_strict_rate": round(float(np.mean([x["lexicon_grounding_rate"] for x in prog_scores])), 4),
             "program_wh_final_acc": round(float(np.mean([x["wh_final_ok"] for x in prog_scores])), 4),
@@ -714,17 +911,18 @@ def main() -> None:
         "reverse_sign_reading_unseen_signers": {
             "n_clips": len(rev_clips),
             "top1_exact_match": round(rev_acc, 4),
-            "top1_ci95": list(rev_ci),
+            "top1_ci95": list(_bootstrap_ci(rev_hits_list, seed=args.seed)),
         },
         "permutation_audit_100x100": {
-            "how2sign_sentences": sent_perm,
-            "asl_citizen_isolated": iso_perm,
+            "how2sign_sentences": {k: v for k, v in sent_perm.items() if k != "per_item_centered_vel_r1"},
+            "asl_citizen_isolated": {k: v for k, v in iso_perm.items() if k != "per_item_centered_vel_r1"},
             "combined_centered_vel_r1": round(perm_score, 4),
         },
-        "physical_non_neutral_nmm_how2sign": nmm_phys,
+        "text_cue_physical_nmm_how2sign": nmm_phys,
         "isolated_production_disjoint_judge": {k: v for k, v in iso_recog.items() if k != "per_clip_scores"},
         "isolated_plan_adherence": round(float(np.mean(iso_plan_accs)), 4) if iso_plan_accs else 0.0,
         "general_capability_mcq_acc": round(mcq_acc, 4),
+        "word_lookup_baseline": lookup_res,
         "gen_sec": gen_sec,
         "total_sec": round(time.time() - t0, 1),
     }
@@ -732,7 +930,7 @@ def main() -> None:
     (args.output_dir / "intelligibility_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (args.output_dir / "viewer_real.json").write_text(json.dumps({"clips": viewer_real}), encoding="utf-8")
     (args.output_dir / "viewer_pred.json").write_text(json.dumps({"clips": viewer_pred}), encoding="utf-8")
-    print("\n=== HARDENED ASL SIGN-INTELLIGIBILITY EVAL SUMMARY ===", flush=True)
+    print("\n=== HARDENED ASL SIGN-INTELLIGIBILITY EVAL SUMMARY (v3) ===", flush=True)
     print(json.dumps(summary, indent=2), flush=True)
 
 

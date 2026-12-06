@@ -873,11 +873,21 @@ def train_asl_citizen_recognizer_v3(
 
     cit_root = Path(VOL_MOUNT) / "asl_citizen"
     if train_on_test_split:
-        # STRICTLY DISJOINT EVAL-ONLY JUDGE: train ONLY on `test` signers (11 signers), validate on `val` (6 signers)
-        tr_clips = load_parquet_clips([str(cit_root / "test")])
-        va_clips = load_parquet_clips([str(cit_root / "val")])
-        te_clips = va_clips
+        # STRICTLY DISJOINT EVAL-ONLY JUDGE: split the 11 `test` signers into 9 judge-train + 2 judge-val!
+        # Leaves ALL 6 `val` signers 100% untouched for final unseen evaluation (zero checkpoint-selection leakage!).
+        all_test = load_parquet_clips([str(cit_root / "test")])
+        test_signers = sorted({c["video_id"] for c in all_test})
+        judge_val_signers = set(test_signers[-2:])
+        tr_clips = [c for c in all_test if c["video_id"] not in judge_val_signers]
+        va_clips = [c for c in all_test if c["video_id"] in judge_val_signers]
+        te_clips = load_parquet_clips([str(cit_root / "val")])  # truly untouched 6-signer final test!
         folder_prefix = "asl_citizen_eval_judge"
+        print(
+            f"[EVAL-JUDGE] 9 judge-train signers ({len(tr_clips)} clips) | "
+            f"2 judge-val signers ({len(va_clips)} clips) | "
+            f"6 untouched final-eval signers ({len(te_clips)} clips)",
+            flush=True,
+        )
     else:
         tr_clips = load_parquet_clips([str(cit_root / "train")])
         va_clips = load_parquet_clips([str(cit_root / "val")])

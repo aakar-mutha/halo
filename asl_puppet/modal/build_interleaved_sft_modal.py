@@ -70,8 +70,8 @@ def _get_hf_token() -> str:
 )
 def build_and_push_sft_v2(
     tokenizer_tag: str = "fsq_v6_full",
-    compose_repeats: int = 2,
-    max_reverse_rows: int = 14000,
+    compose_repeats: int = 3,
+    max_reverse_rows: int = 16000,
     max_h2s_rows: int = 8000,
     replay_ratio: float = 0.20,
     seed: int = 42,

@@ -377,8 +377,13 @@ def score_lewis_and_push_grpo(
     from huggingface_hub import HfApi, snapshot_download
 
     from asl_puppet.data.pose_schema import SLICE_FACE, _headshake_score, extract_facial_nmm
-    from asl_puppet.eval.eval_intelligibility import score_asl_program_quality, score_plan_adherence
-    from asl_puppet.eval.sign_recognizer import load_recognizer_checkpoint, spot_glosses_in_clip
+    from asl_puppet.eval.eval_intelligibility import (
+        blind_spot_sentence_f1,
+        extract_reference_content_glosses,
+        score_asl_program_quality,
+        score_plan_adherence,
+    )
+    from asl_puppet.eval.sign_recognizer import load_recognizer_checkpoint
     from asl_puppet.synthesis.sign_composer import normalize_gloss_key
     from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
 
@@ -515,9 +520,7 @@ def score_lewis_and_push_grpo(
                         checks.append(min(1.0, bf / 0.04))
                     nmm_phys = float(np.mean(checks)) if checks else 1.0
 
-                # Anti-gaming: also reward blind spotting against reference English content words (never self-gloss only!)
-                from asl_puppet.eval.eval_intelligibility import blind_spot_sentence_f1, extract_reference_content_glosses
-
+                # Anti-gaming: strictly bounded [0,1] blind spotting F1 against reference English content words!
                 ref_content = extract_reference_content_glosses(rec["english"], {k: [v] for k, v in norm2i_full.items()})
                 spot_f1 = (
                     blind_spot_sentence_f1(recog_full, vocab_full, full_xy, ref_content)["f1_top5"]
