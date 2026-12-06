@@ -115,13 +115,16 @@ def _get_hf_token() -> str:
     volumes={"/mnt/halo": halo_vol},
     secrets=[hf_secret],
     timeout=6 * 3600,
+    nonpreemptible=True,
+    retries=modal.Retries(max_retries=3, initial_delay=15.0),
 )
 def run_stage1_v2_sft(
     num_train_epochs: float = 3.0,
     learning_rate: float = 2.5e-5,
     push_to_hub: bool = True,
 ) -> dict[str, Any]:
-    """Run untouched Halo 1.3.0 SFT on Sign-Interleaved `iamaakar/asl-puppet-sft-v2` (4x H200, ~1.8h)."""
+    """Run untouched Halo 1.3.0 SFT on Sign-Interleaved `iamaakar/asl-puppet-sft-v2` (nonpreemptible 4x H200, ~1.9h)."""
+    import threading
     from huggingface_hub import HfApi
 
     halo_vol.reload()
@@ -141,15 +144,20 @@ def run_stage1_v2_sft(
         f"--num_train_epochs={num_train_epochs}",
         f"--learning_rate={learning_rate}",
         "--gradient_accumulation_steps=4",
+        "--save_steps=100",
         "--save_only_model=false",
         "--save_total_limit=1",
         "--report_to=none",
     ]
-    # Auto-resume ONLY if a full checkpoint (with optimizer/trainer state) exists from a prior preempted run
+    # Auto-resume ONLY if a full checkpoint (with optimizer state) exists from a prior interrupted run
     ckpt_root = Path(SFT_V2_CKPT_VOL)
     if ckpt_root.exists():
         resumable = sorted(
-            [p for p in ckpt_root.iterdir() if p.is_dir() and p.name.startswith("checkpoint-") and (p / "optimizer.pt").exists()],
+            [
+                p
+                for p in ckpt_root.iterdir()
+                if p.is_dir() and p.name.startswith("checkpoint-") and any(p.rglob("*optim*"))
+            ],
             key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else 0,
         )
         if resumable:
@@ -161,11 +169,26 @@ def run_stage1_v2_sft(
     if push_to_hub:
         cmd.extend([f"--push_to_hub=true", f"--hub_model_id={SFT_V2_HUB_MODEL}", "--hub_private_repo=true"])
 
+    stop_evt = threading.Event()
+
+    def _periodic_commit() -> None:
+        while not stop_evt.wait(600.0):
+            try:
+                halo_vol.commit()
+            except Exception:
+                pass
+
+    committer = threading.Thread(target=_periodic_commit, daemon=True)
+    committer.start()
+
     os.chdir("/workspace")
     print(f"[sft_v2_train] Launching: {' '.join(cmd)}", flush=True)
     t0 = time.time()
-    proc = subprocess.run(cmd, check=False)
-    halo_vol.commit()
+    try:
+        proc = subprocess.run(cmd, check=False)
+    finally:
+        stop_evt.set()
+        halo_vol.commit()
     elapsed = round(time.time() - t0, 1)
     if proc.returncode != 0:
         raise RuntimeError(f"Halo Stage-1 v2 SFT failed with code {proc.returncode} after {elapsed}s")
