@@ -172,12 +172,13 @@ def compute_blind_spot_f1_from_probs(
     top_k: int = 5,
     conf_thresh: float = 0.20,
 ) -> dict[str, float]:
-    """Strictly bounded [0, 1] spotting F1 (`f1_top1` is primary; `f1_top5` is diagnostic only!).
+    """Strictly bounded [0, 1] spotting metrics (`recall_len_top1` is primary; `f1_top1`, `f1_top5`, `precision_top1` are diagnostic).
 
-    - Primary metric `f1_top1` pairs STRICT Top-1 recall with STRICT Top-1 precision (both from the same
-      confident Top-1 prediction set at `conf_thresh=0.20`, filtering low-confidence transition frames).
-      Holding a single blended pose has at most 1 distinct Top-1 sign, so it CANNOT game multi-sign sentences!
-    - Two-sided length penalty punishes both overly short gestures (<0.5x expected windows) and spam (>2.0x).
+    - Primary metric `recall_len_top1 = recall_top1 * length_penalty`:
+      Adding an attempted sign can NEVER lower recall (eliminates the F1 sign-dropping incentive on short
+      2-3 word sentences under 40-60% unseen-signer accuracy), while `length_penalty` stops duration spam
+      (>2.0x expected windows) and strict Top-1 matching kills blended-pose top-5 gaming (holding 1 sign = 1/n).
+    - `conf_thresh=0.20` filters low-confidence transition frames.
     """
     ref_set = set(ref_norm_glosses)
     n_win = int(probs.shape[0])
@@ -187,6 +188,7 @@ def compute_blind_spot_f1_from_probs(
             "recall_top5": 0.0,
             "precision_top1": 0.0,
             "length_penalty": 0.0,
+            "recall_len_top1": 0.0,
             "f1_top1": 0.0,
             "f1_top5": 0.0,
             "n_ref": float(len(ref_set)),
@@ -217,9 +219,10 @@ def compute_blind_spot_f1_from_probs(
     else:
         len_pen = 1.0
 
-    # Primary un-gameable metric: STRICT Top-1 Recall x STRICT Top-1 Precision x two-sided length penalty
+    # Primary un-gameable & sign-drop-proof metric: STRICT Top-1 Recall x two-sided length penalty
+    recall_len_top1 = rec1 * len_pen
+    # Diagnostics only (never in headline or GRPO reward!)
     f1_top1 = (2.0 * rec1 * prec1 / (rec1 + prec1)) * len_pen if (rec1 + prec1) > 1e-6 else 0.0
-    # Diagnostic only (never in headline or GRPO reward!)
     f1_top5 = (2.0 * rec5 * prec1 / (rec5 + prec1)) * len_pen if (rec5 + prec1) > 1e-6 else 0.0
 
     return {
@@ -227,6 +230,7 @@ def compute_blind_spot_f1_from_probs(
         "recall_top5": round(min(1.0, max(0.0, rec5)), 5),
         "precision_top1": round(min(1.0, max(0.0, prec1)), 5),
         "length_penalty": round(min(1.0, max(0.0, len_pen)), 5),
+        "recall_len_top1": round(min(1.0, max(0.0, recall_len_top1)), 5),
         "f1_top1": round(min(1.0, max(0.0, f1_top1)), 5),
         "f1_top5": round(min(1.0, max(0.0, f1_top5)), 5),
         "n_ref": float(len(ref_set)),
@@ -563,7 +567,7 @@ def _clip_kinematic_sig(xy: np.ndarray, t_fixed: int = 12) -> np.ndarray:
     lo = np.floor(grid).astype(np.int64)
     hi = np.minimum(lo + 1, max(len(xy) - 1, 0))
     a = (grid - lo)[:, None, None]
-    w = ((1.0 - a) * xy[lo, [IDX_LWRIST, IDX_RWRIST], :] + a * xy[hi, [IDX_LWRIST, IDX_RWRIST], :]).reshape(-1)
+    w = ((1.0 - a) * xy[lo][:, [IDX_LWRIST, IDX_RWRIST], :] + a * xy[hi][:, [IDX_LWRIST, IDX_RWRIST], :]).reshape(-1)
     lh_tips = (xy[:, SLICE_LHAND][:, [4, 8, 12, 16, 20]] - xy[:, SLICE_LHAND][:, 0:1]).mean(axis=0).reshape(-1)
     rh_tips = (xy[:, SLICE_RHAND][:, [4, 8, 12, 16, 20]] - xy[:, SLICE_RHAND][:, 0:1]).mean(axis=0).reshape(-1)
     v = np.concatenate([w, lh_tips, rh_tips]).astype(np.float32)
@@ -615,7 +619,7 @@ def run_word_lookup_baseline(
             spans.append(NMMSpan(0, len(dirs), "yn-q:brow-raise"))
         xy = composer.compose(dirs, spans, rng=rng, smooth_final=True)["xy"]
         sent_xys.append(xy)
-        sent_f1s.append(blind_spot_sentence_f1(eval_judge, judge_vocab, xy, c["ref_content_glosses"])["f1_top1"])
+        sent_f1s.append(blind_spot_sentence_f1(eval_judge, judge_vocab, xy, c["ref_content_glosses"])["recall_len_top1"])
         sent_p.append(xy)
         sent_r.append(c["xy"])
     s_perm = trajectory_permutation_audit(sent_p, sent_r, n_samples=100)
@@ -649,7 +653,7 @@ def run_word_lookup_baseline(
     head = 0.40 * float(np.mean(sent_f1s)) + 0.20 * rev_acc + 0.20 * perm_s + 0.10 * nmm_b["nmm_excess_over_always_moving"] + 0.10 * iso_s
     return {
         "headline_sign_intelligibility": round(float(head), 5),
-        "sentence_blind_spot_f1_top1": round(float(np.mean(sent_f1s)), 4),
+        "sentence_blind_spot_recall_len_top1": round(float(np.mean(sent_f1s)), 4),
         "reverse_sign_reading_1nn_top1": round(rev_acc, 4),
         "how2sign_perm_centered_r1": s_perm["centered_r1"],
         "asl_citizen_perm_centered_r1": i_perm["centered_r1"],
@@ -834,14 +838,15 @@ def main() -> None:
     iso_recog = score_isolated_clips_with_recognizer(eval_judge, judge_vocab, iso_pred_xys, [c["gloss"] for c in iso_clips])
     iso_perm = trajectory_permutation_audit(iso_matched_p, iso_matched_r, n_samples=100)
 
-    # --- Slice 2: Sentence English-Meaning -> Decoded Motion Blind Spotting F1 (40%) + Reward-vs-Judge Gap ---
+    # --- Slice 2: Sentence English-Meaning -> Decoded Motion Blind Spotting Recall*Len (40%) + Reward-vs-Judge Gap ---
     sent_comps = comps[sent_start:sent_end]
+    sent_spot_primary_vals: list[float] = []
     sent_f1_vals: list[float] = []
     sent_f1_top1_vals: list[float] = []
     sent_rec1_vals: list[float] = []
     sent_rec5_vals: list[float] = []
     sent_prec1_vals: list[float] = []
-    sent_rl_f1_vals: list[float] = []
+    sent_rl_primary_vals: list[float] = []
     sent_decoded_xys: list[np.ndarray | None] = []
     sent_matched_p: list[np.ndarray] = []
     sent_matched_r: list[np.ndarray] = []
@@ -857,26 +862,30 @@ def main() -> None:
 
         if xy_sent is not None:
             sp = blind_spot_sentence_f1(eval_judge, judge_vocab, xy_sent, c["ref_content_glosses"])
+            sent_spot_primary_vals.append(sp["recall_len_top1"])
             sent_f1_vals.append(sp["f1_top5"])
             sent_f1_top1_vals.append(sp["f1_top1"])
             sent_rec1_vals.append(sp["recall_top1"])
             sent_rec5_vals.append(sp["recall_top5"])
             sent_prec1_vals.append(sp["precision_top1"])
             if reward_listener is not None:
-                sent_rl_f1_vals.append(blind_spot_sentence_f1(reward_listener, reward_vocab, xy_sent, c["ref_content_glosses"])["f1_top1"])
+                sent_rl_primary_vals.append(
+                    blind_spot_sentence_f1(reward_listener, reward_vocab, xy_sent, c["ref_content_glosses"])["recall_len_top1"]
+                )
             sent_matched_p.append(xy_sent)
             sent_matched_r.append(c["xy"])
             if len(viewer_pred) < 30:
                 viewer_real.append(_xy_to_viewer_entry(c, c["xy"], source="real-how2sign-test"))
                 viewer_pred.append(_xy_to_viewer_entry(c, xy_sent, source=f"pred ({Path(args.model).name})", extra_gloss=f"REF_WORDS: {' '.join(c['ref_content_glosses'])}"))
         else:
+            sent_spot_primary_vals.append(0.0)
             sent_f1_vals.append(0.0)
             sent_f1_top1_vals.append(0.0)
             sent_rec1_vals.append(0.0)
             sent_rec5_vals.append(0.0)
             sent_prec1_vals.append(0.0)
             if reward_listener is not None:
-                sent_rl_f1_vals.append(0.0)
+                sent_rl_primary_vals.append(0.0)
 
     sent_perm = trajectory_permutation_audit(sent_matched_p, sent_matched_r, n_samples=100)
     nmm_phys = compute_non_neutral_physical_nmm_f1(sent_decoded_xys, [str(c.get("nmm_tag", "neutral")) for c in sent_clips])
@@ -896,10 +905,11 @@ def main() -> None:
     mcq_hits = sum(1 for (_, ans), comp in zip(_GENERAL_MCQS, mcq_comps, strict=True) if _extract_mcq_letter_strict(comp) == ans)
     mcq_acc = mcq_hits / len(_GENERAL_MCQS)
 
-    # Hardened Headline (0..1, strictly bounded, using STRICT `f1_top1` and NMM EXCESS above always-moving dummy!):
+    # Hardened Headline (0..1, strictly bounded, using STRICT `recall_len_top1` and NMM EXCESS above always-moving dummy!):
+    sent_primary_mean = float(np.mean(sent_spot_primary_vals)) if sent_spot_primary_vals else 0.0
     sent_f1_top1_mean = float(np.mean(sent_f1_top1_vals)) if sent_f1_top1_vals else 0.0
     sent_f1_top5_mean = float(np.mean(sent_f1_vals)) if sent_f1_vals else 0.0
-    rl_f1_mean = float(np.mean(sent_rl_f1_vals)) if sent_rl_f1_vals else 0.0
+    rl_primary_mean = float(np.mean(sent_rl_primary_vals)) if sent_rl_primary_vals else 0.0
     perm_score = 0.5 * (
         0.5 * (sent_perm["centered_r1"] + sent_perm["vel_r1"])
         + 0.5 * (iso_perm["centered_r1"] + iso_perm["vel_r1"])
@@ -907,7 +917,7 @@ def main() -> None:
     iso_score = 0.5 * (iso_recog["recognizer_top1"] + iso_recog["recognizer_top5"])
     headline = float(
         np.clip(
-            0.40 * sent_f1_top1_mean
+            0.40 * sent_primary_mean
             + 0.20 * rev_acc
             + 0.20 * perm_score
             + 0.10 * nmm_phys["nmm_excess_over_always_moving"]
@@ -917,7 +927,7 @@ def main() -> None:
         )
     )
     headline_ci = _bootstrap_headline_ci(
-        sent_f1_top1_vals,
+        sent_spot_primary_vals,
         rev_hits_list,
         sent_perm["per_item_centered_vel_r1"],
         iso_perm["per_item_centered_vel_r1"],
@@ -945,14 +955,15 @@ def main() -> None:
         "sentence_english_to_motion": {
             "n_sentences": len(sent_clips),
             "decodable_rate": round(sum(x is not None for x in sent_decoded_xys) / max(len(sent_clips), 1), 4),
-            "blind_spot_f1_top1_eval_judge": round(sent_f1_top1_mean, 4),
-            "blind_spot_f1_top1_ci95": list(_bootstrap_ci(sent_f1_top1_vals, seed=args.seed)),
+            "blind_spot_recall_len_top1_eval_judge": round(sent_primary_mean, 4),
+            "blind_spot_recall_len_top1_ci95": list(_bootstrap_ci(sent_spot_primary_vals, seed=args.seed)),
+            "blind_spot_f1_top1_diagnostic": round(sent_f1_top1_mean, 4),
             "blind_spot_f1_top5_diagnostic": round(sent_f1_top5_mean, 4),
             "blind_spot_recall_top1": round(float(np.mean(sent_rec1_vals)), 4),
             "blind_spot_recall_top5": round(float(np.mean(sent_rec5_vals)), 4),
-            "blind_spot_precision_top1": round(float(np.mean(sent_prec1_vals)), 4),
-            "blind_spot_f1_top1_reward_listener": round(rl_f1_mean, 4) if reward_listener is not None else None,
-            "reward_vs_judge_gap_track_delta_from_sft": round(rl_f1_mean - sent_f1_top1_mean, 4) if reward_listener is not None else None,
+            "blind_spot_precision_top1_diagnostic": round(float(np.mean(sent_prec1_vals)), 4),
+            "blind_spot_recall_len_top1_reward_listener": round(rl_primary_mean, 4) if reward_listener is not None else None,
+            "reward_vs_judge_gap_track_delta_from_sft": round(rl_primary_mean - sent_primary_mean, 4) if reward_listener is not None else None,
             "program_valid_rate": round(float(np.mean([x["valid_program"] for x in prog_scores])), 4),
             "program_lexicon_strict_rate": round(float(np.mean([x["lexicon_grounding_rate"] for x in prog_scores])), 4),
             "program_wh_final_acc": round(float(np.mean([x["wh_final_ok"] for x in prog_scores])), 4),

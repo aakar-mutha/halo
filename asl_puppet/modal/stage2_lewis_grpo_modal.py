@@ -523,10 +523,10 @@ def score_lewis_and_push_grpo(
                         checks.append(min(1.0, bf / 0.04))
                     nmm_phys = float(np.mean(checks)) if checks else 1.0
 
-                # Anti-gaming: STRICT `f1_top1` blind spotting against reference English content words (kills blended-pose top-5 exploit!)
+                # Anti-gaming: STRICT `recall_len_top1` blind spotting against reference English content words (kills blended-pose AND sign-dropping!)
                 ref_content = extract_reference_content_glosses(rec["english"], {k: [v] for k, v in norm2i_full.items()})
                 spot_f1 = (
-                    blind_spot_sentence_f1(recog_full, vocab_full, full_xy, ref_content)["f1_top1"]
+                    blind_spot_sentence_f1(recog_full, vocab_full, full_xy, ref_content)["recall_len_top1"]
                     if ref_content
                     else lewis_mean
                 )
