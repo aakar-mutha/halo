@@ -401,6 +401,7 @@ def score_lewis_and_push_grpo(
             allow_patterns=[
                 f"tokenizer/{tokenizer_tag}/fsq_tokenizer.pt",
                 "eval/asl_citizen_recognizer_v2_k500/asl_citizen_recognizer.pt",
+                "eval/asl_citizen_recognizer_v3_k2731/asl_citizen_recognizer.pt",
             ],
             token=tok,
         )
@@ -409,33 +410,49 @@ def score_lewis_and_push_grpo(
     fsq = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).to(device).eval()
     fsq.load_state_dict(fckpt["state_dict"])
 
-    recognizer, vocab, rckpt = load_recognizer_checkpoint(
+    # Dual independent frozen Listeners: V2 K=500 (76.5% unseen-test Top-1) + V3 K=2731 (full 2,731-sign coverage!)
+    recog_500, vocab_500, _ = load_recognizer_checkpoint(
         snap / "eval" / "asl_citizen_recognizer_v2_k500" / "asl_citizen_recognizer.pt", device=device
     )
-    g2i = {g.upper(): i for i, g in enumerate(vocab)}
-    norm2i = {normalize_gloss_key(g): i for i, g in enumerate(vocab)}
-    recog_norm_set = set(norm2i.keys())
+    recog_full, vocab_full, _ = load_recognizer_checkpoint(
+        snap / "eval" / "asl_citizen_recognizer_v3_k2731" / "asl_citizen_recognizer.pt", device=device
+    )
+    g2i_500 = {g.upper(): i for i, g in enumerate(vocab_500)}
+    norm2i_500 = {normalize_gloss_key(g): i for i, g in enumerate(vocab_500)}
+    g2i_full = {g.upper(): i for i, g in enumerate(vocab_full)}
+    norm2i_full = {normalize_gloss_key(g): i for i, g in enumerate(vocab_full)}
+    recog_norm_set = set(norm2i_full.keys())
 
     @torch.no_grad()
-    def _lewis_sign_score(xy: np.ndarray, gloss: str) -> float:
-        """Mutual-information Lewis signaling score in [0, 1] from frozen independent Recognizer."""
-        gu = gloss.upper().strip()
-        tid = g2i.get(gu, norm2i.get(normalize_gloss_key(gu)))
-        if tid is None or len(xy) < 3:
-            return 0.0
+    def _score_one_listener(model: torch.nn.Module, xy: np.ndarray, tid: int, n_cls: int) -> float:
         t_len = min(len(xy), 48)
         arr = np.zeros((1, 48, 123, 2), dtype=np.float32)
         msk = np.zeros((1, 48), dtype=np.bool_)
         arr[0, :t_len] = xy[:t_len]
         msk[0, :t_len] = True
-        logits = recognizer(torch.from_numpy(arr).to(device), torch.from_numpy(msk).to(device))[0]
+        logits = model(torch.from_numpy(arr).to(device), torch.from_numpy(msk).to(device))[0]
         probs = torch.softmax(logits, dim=-1)
         logp = torch.log_softmax(logits, dim=-1)
         p_t = float(probs[tid].item())
         lp_norm = float(np.clip((logp[tid].item() + 10.0) / 10.0, 0.0, 1.0))
-        top10 = logits.topk(min(10, len(vocab))).indices.cpu().tolist()
+        top10 = logits.topk(min(10, n_cls)).indices.cpu().tolist()
         rank_bonus = 1.0 if tid == top10[0] else (0.65 if tid in top10[:5] else (0.35 if tid in top10 else 0.0))
         return float(0.45 * p_t + 0.35 * rank_bonus + 0.20 * lp_norm)
+
+    def _lewis_sign_score(xy: np.ndarray, gloss: str) -> float:
+        """Mutual-information Lewis signaling score in [0, 1] using V2 K=500 + V3 K=2731 ensemble."""
+        if len(xy) < 3:
+            return 0.0
+        gu = gloss.upper().strip()
+        nk = normalize_gloss_key(gu)
+        tid_500 = g2i_500.get(gu, norm2i_500.get(nk))
+        tid_full = g2i_full.get(gu, norm2i_full.get(nk))
+        scores = []
+        if tid_500 is not None:
+            scores.append(_score_one_listener(recog_500, xy, tid_500, len(vocab_500)))
+        if tid_full is not None:
+            scores.append(_score_one_listener(recog_full, xy, tid_full, len(vocab_full)))
+        return float(np.mean(scores)) if scores else 0.0
 
     scored_groups: list[dict[str, Any]] = []
     iso_hits_top1 = iso_total = 0
@@ -462,11 +479,10 @@ def score_lewis_and_push_grpo(
                     r *= 0.75
                 rewards.append(round(float(np.clip(r, 0.0, 1.0)), 5))
             else:
-                # Sentence-level Lewis reward: per-sign Recognizer + plan adherence + <asl_program> + physical NMM!
+                # Sentence-level Lewis reward: English-content blind spotting F1 + per-sign Recognizer + plan + physical NMM!
                 ps = score_asl_program_quality(
                     comp,
                     ref_english=rec["english"],
-                    ref_nmm_types=set(rec.get("ref_nmm_types", [])),
                     lexicon_norm=recog_norm_set,
                 )
                 per_sign_lewis = []
@@ -499,8 +515,17 @@ def score_lewis_and_push_grpo(
                         checks.append(min(1.0, bf / 0.04))
                     nmm_phys = float(np.mean(checks)) if checks else 1.0
 
-                prog_score = 0.4 * ps["lexicon_grounding_rate"] + 0.4 * ps["nmm_span_f1"] + 0.2 * ps["wh_final_ok"]
-                r = 0.40 * lewis_mean + 0.20 * prog_score + 0.15 * plan_mean + 0.15 * nmm_phys + 0.10 * clean_stop
+                # Anti-gaming: also reward blind spotting against reference English content words (never self-gloss only!)
+                from asl_puppet.eval.eval_intelligibility import blind_spot_sentence_f1, extract_reference_content_glosses
+
+                ref_content = extract_reference_content_glosses(rec["english"], {k: [v] for k, v in norm2i_full.items()})
+                spot_f1 = (
+                    blind_spot_sentence_f1(recog_full, vocab_full, full_xy, ref_content)["f1_top5"]
+                    if ref_content
+                    else lewis_mean
+                )
+                prog_score = 0.7 * ps["lexicon_grounding_rate"] + 0.3 * ps["wh_final_ok"]
+                r = 0.35 * spot_f1 + 0.25 * lewis_mean + 0.15 * prog_score + 0.10 * plan_mean + 0.10 * nmm_phys + 0.05 * clean_stop
                 if "</interleaved_motion>" not in comp.lower():
                     r *= 0.45
                 rewards.append(round(float(np.clip(r, 0.0, 1.0)), 5))

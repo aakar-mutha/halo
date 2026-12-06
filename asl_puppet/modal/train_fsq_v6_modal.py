@@ -185,6 +185,17 @@ def train_fsq_v6(
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / "fsq_tokenizer.pt"
 
+    # Resume cleanly from saved volume checkpoint if an earlier run passed 13/13 gates before local disconnect!
+    start_ep = 1
+    if ckpt_path.exists():
+        prev = torch.load(ckpt_path, map_location=device, weights_only=False)
+        if prev.get("config") == cfg.to_dict():
+            model.load_state_dict(prev["state_dict"])
+            start_ep = int(prev.get("best_epoch", 0)) + 1
+            print(f"[fsq_v6] Resuming cleanly from saved checkpoint at epoch {start_ep - 1} -> {epochs}", flush=True)
+            for _ in range(start_ep - 1):
+                sched.step()
+
     @torch.no_grad()
     def _eval_split(clips: list[dict[str, Any]], baselines: dict[str, Any]) -> tuple[dict[str, float], dict[str, Any]]:
         model.eval()
@@ -199,8 +210,8 @@ def train_fsq_v6(
         return metrics, gates
 
     best_score = 1e9
-    best_ep = 0
-    for ep in range(1, epochs + 1):
+    best_ep = max(0, start_ep - 1)
+    for ep in range(start_ep, epochs + 1):
         model.train()
         loss_sum = 0.0
         n_b = 0

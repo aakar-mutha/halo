@@ -114,12 +114,20 @@ def canonical_to_stokoe_features(xy: torch.Tensor) -> torch.Tensor:
 
 
 class ASLCitizenSignRecognizerV2(nn.Module):
-    """High-accuracy Stokoe-feature + Multi-Scale Conv + Transformer + Cosine Classifier Sign Recognizer."""
+    """High-accuracy Stokoe-feature + Multi-Scale Conv + Transformer Sign Recognizer (linear or cosine head)."""
 
-    def __init__(self, num_classes: int, *, hidden_dim: int = 384, dropout: float = 0.25) -> None:
+    def __init__(
+        self,
+        num_classes: int,
+        *,
+        hidden_dim: int = 384,
+        dropout: float = 0.20,
+        use_cosine: bool = False,
+    ) -> None:
         super().__init__()
         self.num_classes = num_classes
         self.hidden_dim = hidden_dim
+        self.use_cosine = use_cosine
         self.in_norm = nn.LayerNorm(532)
         self.stem_k3 = nn.Conv1d(532, hidden_dim // 2, kernel_size=3, padding=1)
         self.stem_k5 = nn.Conv1d(532, hidden_dim // 2, kernel_size=5, padding=2)
@@ -145,10 +153,15 @@ class ASLCitizenSignRecognizerV2(nn.Module):
             nn.Linear(hidden_dim * 2, hidden_dim),
             nn.LayerNorm(hidden_dim),
         )
-        # Cosine similarity classifier with learnable temperature (sharp decision boundaries across 500-2731 classes)
-        self.weight = nn.Parameter(torch.empty(num_classes, hidden_dim))
-        nn.init.xavier_uniform_(self.weight)
-        self.logit_scale = nn.Parameter(torch.tensor(16.0))
+        if use_cosine:
+            self.weight = nn.Parameter(torch.empty(num_classes, hidden_dim))
+            nn.init.xavier_uniform_(self.weight)
+            self.logit_scale = nn.Parameter(torch.tensor(16.0))
+            self.head = None
+        else:
+            self.weight = None
+            self.logit_scale = None
+            self.head = nn.Linear(hidden_dim, num_classes)
 
     def forward(self, xy: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         feats = self.in_norm(canonical_to_stokoe_features(xy))  # [B, T, 532]
@@ -164,20 +177,66 @@ class ASLCitizenSignRecognizerV2(nn.Module):
         w = torch.softmax(attn_logits, dim=1)
         p0 = (h * w[..., 0:1]).sum(dim=1)
         p1 = (h * w[..., 1:2]).sum(dim=1)
-        emb = F.normalize(self.proj(torch.cat([p0, p1], dim=-1)), dim=-1)
-        w_norm = F.normalize(self.weight, dim=-1)
-        scale = self.logit_scale.clamp(4.0, 32.0)
-        return scale * (emb @ w_norm.T)
+        raw_emb = self.proj(torch.cat([p0, p1], dim=-1))
+        if self.use_cosine and self.weight is not None and self.logit_scale is not None:
+            emb = F.normalize(raw_emb, dim=-1)
+            w_norm = F.normalize(self.weight, dim=-1)
+            scale = self.logit_scale.clamp(4.0, 32.0)
+            return scale * (emb @ w_norm.T)
+        assert self.head is not None
+        return self.head(raw_emb)
+
+
+class ASLCitizenSignRecognizerV3(nn.Module):
+    """Proven 1D-ResNet + Multi-Scale Conv + 532-dim Stokoe Features + Dual Attention Pooling (scales cleanly to 2,731 classes)."""
+
+    def __init__(self, num_classes: int, *, hidden_dim: int = 512, dropout: float = 0.25) -> None:
+        super().__init__()
+        self.num_classes = num_classes
+        self.hidden_dim = hidden_dim
+        self.in_norm = nn.LayerNorm(532)
+        self.stem_k3 = nn.Conv1d(532, hidden_dim // 2, kernel_size=3, padding=1)
+        self.stem_k5 = nn.Conv1d(532, hidden_dim // 2, kernel_size=5, padding=2)
+        self.blocks = nn.Sequential(
+            _TemporalResBlock(hidden_dim, dropout=dropout),
+            _TemporalResBlock(hidden_dim, dropout=dropout),
+            _TemporalResBlock(hidden_dim, dropout=dropout),
+            _TemporalResBlock(hidden_dim, dropout=dropout),
+        )
+        self.attn_pool = nn.Linear(hidden_dim, 2)
+        self.head = nn.Sequential(
+            nn.LayerNorm(hidden_dim * 2),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 2, num_classes),
+        )
+
+    def forward(self, xy: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        feats = self.in_norm(canonical_to_stokoe_features(xy))  # [B, T, 532]
+        ft = feats.transpose(1, 2)
+        h = torch.cat([self.stem_k3(ft), self.stem_k5(ft)], dim=1)
+        h = self.blocks(h).transpose(1, 2)  # [B, T, H]
+        attn_logits = self.attn_pool(h)  # [B, T, 2]
+        if mask is not None:
+            attn_logits = attn_logits.masked_fill(~mask.unsqueeze(-1), -1e9)
+        w = torch.softmax(attn_logits, dim=1)
+        p0 = (h * w[..., 0:1]).sum(dim=1)
+        p1 = (h * w[..., 1:2]).sum(dim=1)
+        return self.head(torch.cat([p0, p1], dim=-1))
 
 
 def load_recognizer_checkpoint(ckpt_path: str | Path, device: torch.device | str = "cpu") -> tuple[nn.Module, list[str], dict[str, Any]]:
-    """Load either v1 (`ASLCitizenSignRecognizer`) or v2 (`ASLCitizenSignRecognizerV2`) recognizer checkpoint."""
+    """Load v1, v2, or v3 recognizer checkpoint cleanly."""
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     vocab: list[str] = ckpt["vocab"]
     arch = ckpt.get("arch", "v1")
-    hdim = int(ckpt.get("hidden_dim", 384 if arch == "v2" else 256))
-    if arch == "v2":
-        model: nn.Module = ASLCitizenSignRecognizerV2(num_classes=len(vocab), hidden_dim=hdim).to(device).eval()
+    hdim = int(ckpt.get("hidden_dim", 512 if arch == "v3" else (384 if arch == "v2" else 256)))
+    if arch == "v3":
+        model: nn.Module = ASLCitizenSignRecognizerV3(num_classes=len(vocab), hidden_dim=hdim).to(device).eval()
+    elif arch == "v2":
+        use_cosine = bool(ckpt.get("use_cosine", "weight" in ckpt["state_dict"]))
+        model = ASLCitizenSignRecognizerV2(
+            num_classes=len(vocab), hidden_dim=hdim, use_cosine=use_cosine
+        ).to(device).eval()
     else:
         model = ASLCitizenSignRecognizer(num_classes=len(vocab), hidden_dim=hdim).to(device).eval()
     model.load_state_dict(ckpt["state_dict"])

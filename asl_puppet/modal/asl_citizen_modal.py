@@ -736,8 +736,8 @@ def train_asl_citizen_recognizer_v2(
     va_loader = DataLoader(va_ds, batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
     te_loader = DataLoader(te_ds, batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
 
-    model = ASLCitizenSignRecognizerV2(num_classes=len(vocab), hidden_dim=384, dropout=0.25).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
+    model = ASLCitizenSignRecognizerV2(num_classes=len(vocab), hidden_dim=384, dropout=0.20, use_cosine=False).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=1.4e-3, weight_decay=2e-3)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
     @torch.no_grad()
@@ -796,6 +796,7 @@ def train_asl_citizen_recognizer_v2(
                 torch.save(
                     {
                         "arch": "v2",
+                        "use_cosine": False,
                         "vocab": vocab,
                         "hidden_dim": model.hidden_dim,
                         "state_dict": model.state_dict(),
@@ -831,6 +832,198 @@ def train_asl_citizen_recognizer_v2(
     return summary
 
 
+@app.function(
+    image=gpu_image,
+    gpu="L4",
+    cpu=8,
+    memory=32768,
+    timeout=7200,
+    volumes={VOL_MOUNT: vol},
+    secrets=[hf_secret],
+)
+def train_asl_citizen_recognizer_v3(
+    top_k_glosses: int = 500,
+    epochs: int = 55,
+    batch_size: int = 128,
+    lr: float = 1.2e-3,
+    seed: int = 42,
+    train_on_test_split: bool = False,
+) -> dict[str, Any]:
+    """Train Mirror-Invariant Stokoe 1D-ResNet V3.
+
+    When ``train_on_test_split=True``, trains STRICTLY on ``asl_citizen/test`` (11 signers, 32,927 clips —
+    0% overlap with ``asl_citizen/train`` used by SFT, FSQ, and RL!) to produce a leak-free Eval-Only Judge
+    uploaded to ``eval/asl_citizen_eval_judge_k{K}``.
+    """
+    import numpy as np
+    import torch
+    import torch.nn.functional as F
+    from huggingface_hub import HfApi
+    from torch.utils.data import DataLoader, Dataset
+
+    from asl_puppet.eval.sign_recognizer import ASLCitizenSignRecognizerV3, mirror_canonical_pose
+    from asl_puppet.tokenizer.train_fsq import load_parquet_clips
+
+    t0 = time.time()
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    device = torch.device("cuda")
+    vol.reload()
+
+    cit_root = Path(VOL_MOUNT) / "asl_citizen"
+    if train_on_test_split:
+        # STRICTLY DISJOINT EVAL-ONLY JUDGE: train ONLY on `test` signers (11 signers), validate on `val` (6 signers)
+        tr_clips = load_parquet_clips([str(cit_root / "test")])
+        va_clips = load_parquet_clips([str(cit_root / "val")])
+        te_clips = va_clips
+        folder_prefix = "asl_citizen_eval_judge"
+    else:
+        tr_clips = load_parquet_clips([str(cit_root / "train")])
+        va_clips = load_parquet_clips([str(cit_root / "val")])
+        te_clips = load_parquet_clips([str(cit_root / "test")])
+        folder_prefix = "asl_citizen_recognizer_v3"
+
+    counts = Counter(c["gloss"].upper() for c in tr_clips if c.get("gloss"))
+    vocab = [g for g, _ in counts.most_common(top_k_glosses)]
+    gloss_to_id = {g: i for i, g in enumerate(vocab)}
+
+    class _SignDSV3(Dataset):
+        def __init__(self, clips: list[dict[str, Any]], max_frames: int = 48, train: bool = True) -> None:
+            self.items = [(c["xy"], gloss_to_id[c["gloss"].upper()]) for c in clips if c.get("gloss", "").upper() in gloss_to_id]
+            self.max_frames = max_frames
+            self.train = train
+
+        def __len__(self) -> int:
+            return len(self.items)
+
+        def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, int]:
+            xy, label = self.items[idx]
+            clip = xy.copy()
+            if self.train:
+                # 50% exact L<->R mirror augmentation (fixes left-handed unseen signers!)
+                if random.random() < 0.5:
+                    clip = mirror_canonical_pose(clip)
+                if random.random() < 0.7 and len(clip) >= 8:
+                    new_t = max(6, int(round(len(clip) * random.uniform(0.80, 1.25))))
+                    grid = np.linspace(0, len(clip) - 1, new_t)
+                    lo = np.floor(grid).astype(np.int64)
+                    hi = np.minimum(lo + 1, len(clip) - 1)
+                    a = (grid - lo)[:, None, None].astype(np.float32)
+                    clip = (1.0 - a) * clip[lo] + a * clip[hi]
+                scale = np.float32(random.uniform(0.90, 1.10))
+                shift = np.random.uniform(-0.04, 0.04, size=(1, 1, 2)).astype(np.float32)
+                clip = clip * scale + shift + np.random.normal(0.0, 0.005, size=clip.shape).astype(np.float32)
+
+            t_len = min(len(clip), self.max_frames)
+            out = np.zeros((self.max_frames, 123, 2), dtype=np.float32)
+            mask = np.zeros((self.max_frames,), dtype=np.bool_)
+            out[:t_len] = clip[:t_len]
+            mask[:t_len] = True
+            return torch.from_numpy(out), torch.from_numpy(mask), label
+
+    tr_ds = _SignDSV3(tr_clips, train=True)
+    va_ds = _SignDSV3(va_clips, train=False)
+    te_ds = _SignDSV3(te_clips, train=False)
+    tr_loader = DataLoader(tr_ds, batch_size=batch_size, shuffle=True, num_workers=4, pin_memory=True)
+    va_loader = DataLoader(va_ds, batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
+    te_loader = DataLoader(te_ds, batch_size=batch_size, shuffle=False, num_workers=2, pin_memory=True)
+
+    model = ASLCitizenSignRecognizerV3(num_classes=len(vocab), hidden_dim=512, dropout=0.25).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=2e-3)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+
+    @torch.no_grad()
+    def _eval_loader(loader: DataLoader, tta_mirror: bool = True) -> dict[str, float]:
+        model.eval()
+        c1 = c5 = c10 = total = 0
+        for xy, mask, y in loader:
+            xy_d = xy.to(device, non_blocking=True)
+            m_d = mask.to(device, non_blocking=True)
+            logits = model(xy_d, m_d)
+            if tta_mirror:
+                xy_m = torch.from_numpy(mirror_canonical_pose(xy.numpy())).to(device, non_blocking=True)
+                logits = 0.5 * (logits + model(xy_m, m_d))
+            y = y.to(device, non_blocking=True)
+            c1 += int((logits.argmax(dim=-1) == y).sum())
+            c5 += int((logits.topk(min(5, len(vocab)), dim=-1).indices == y.unsqueeze(-1)).any(dim=-1).sum())
+            c10 += int((logits.topk(min(10, len(vocab)), dim=-1).indices == y.unsqueeze(-1)).any(dim=-1).sum())
+            total += len(y)
+        return {
+            "top1": round(c1 / max(total, 1), 4),
+            "top5": round(c5 / max(total, 1), 4),
+            "top10": round(c10 / max(total, 1), 4),
+            "n": total,
+        }
+
+    out_dir = Path(VOL_MOUNT) / "eval" / f"{folder_prefix}_k{len(vocab)}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = out_dir / "asl_citizen_recognizer.pt"
+
+    best_val_top1 = -1.0
+    best_val_stats: dict[str, float] = {}
+    for ep in range(1, epochs + 1):
+        model.train()
+        loss_sum = 0.0
+        n_b = 0
+        for xy, mask, y in tr_loader:
+            xy, mask, y = xy.to(device, non_blocking=True), mask.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            loss = F.cross_entropy(model(xy, mask), y, label_smoothing=0.06)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            loss_sum += float(loss.detach().cpu())
+            n_b += 1
+        sched.step()
+        if ep == 1 or ep % 5 == 0 or ep == epochs:
+            vs = _eval_loader(va_loader, tta_mirror=True)
+            print(
+                f"[V3] Epoch {ep:02d}/{epochs} | loss={loss_sum/max(n_b,1):.3f} | "
+                f"val top1={vs['top1']:.2%} top5={vs['top5']:.2%} top10={vs['top10']:.2%}",
+                flush=True,
+            )
+            if vs["top1"] > best_val_top1:
+                best_val_top1 = vs["top1"]
+                best_val_stats = vs
+                torch.save(
+                    {
+                        "arch": "v3",
+                        "vocab": vocab,
+                        "hidden_dim": model.hidden_dim,
+                        "state_dict": model.state_dict(),
+                        "val_metrics": vs,
+                    },
+                    ckpt_path,
+                )
+
+    best_ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    model.load_state_dict(best_ckpt["state_dict"])
+    test_plain = _eval_loader(te_loader, tta_mirror=False)
+    test_tta = _eval_loader(te_loader, tta_mirror=True)
+    print(f"[recog_v3] UNSEEN TEST SIGNERS (plain={test_plain}, tta_mirror={test_tta})", flush=True)
+
+    summary = {
+        "arch": "v3_stokoe_resnet_mirror",
+        "num_classes": len(vocab),
+        "val_metrics_tta": best_val_stats,
+        "test_metrics_plain": test_plain,
+        "test_metrics_tta": test_tta,
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    (out_dir / "recognizer_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    vol.commit()
+
+    HfApi(token=_get_hf_token()).upload_folder(
+        folder_path=str(out_dir),
+        path_in_repo=f"eval/{folder_prefix}_k{len(vocab)}",
+        repo_id=DATA_REPO,
+        repo_type="dataset",
+        commit_message=f"Upload {folder_prefix} (K={len(vocab)}, disjoint_eval={train_on_test_split}, val={best_val_stats['top1']:.3f}, test={test_tta['top1']:.3f})",
+    )
+    return summary
+
+
 @app.local_entrypoint()
 def main(
     action: str = "all",
@@ -860,4 +1053,14 @@ def main(
     if action == "train-recognizer-v2":
         print(f"[V2] Training Mirror-Invariant Stokoe+Transformer Recognizer V2 (K={top_k}, epochs={epochs})...", flush=True)
         rec_res = train_asl_citizen_recognizer_v2.remote(top_k_glosses=top_k, epochs=epochs)
+        print(json.dumps(rec_res, indent=2), flush=True)
+
+    if action == "train-recognizer-v3":
+        print(f"[V3] Training Mirror-Invariant Stokoe 1D-ResNet Recognizer V3 (K={top_k}, epochs={epochs})...", flush=True)
+        rec_res = train_asl_citizen_recognizer_v3.remote(top_k_glosses=top_k, epochs=epochs, train_on_test_split=False)
+        print(json.dumps(rec_res, indent=2), flush=True)
+
+    if action == "train-eval-judge":
+        print(f"[EVAL-JUDGE] Training STRICTLY DISJOINT-SIGNER Eval-Only Judge on asl_citizen/test (K={top_k}, epochs={epochs})...", flush=True)
+        rec_res = train_asl_citizen_recognizer_v3.remote(top_k_glosses=top_k, epochs=epochs, train_on_test_split=True)
         print(json.dumps(rec_res, indent=2), flush=True)

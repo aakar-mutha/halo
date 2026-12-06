@@ -130,21 +130,52 @@ def build_and_push_sft_v2(
         )
     )
 
-    # Build strict forbidden set from ALL eval splits (Competition Step 3 zero-contamination guarantee)
+    # Build strict forbidden set + token-set index for near-duplicate Jaccard >= 0.75 filtering (Competition Step 3)
     forbidden: set[str] = set()
+    forbidden_tok_sets: list[set[str]] = []
     for sp_dir in (snap / "how2sign" / "val_v2", snap / "how2sign" / "test_v2"):
         for c in load_parquet_clips([str(sp_dir)]):
             ns = _norm_en(c.get("english", ""))
-            if ns:
+            if ns and ns not in forbidden:
                 forbidden.add(ns)
+                toks = set(ns.split())
+                if len(toks) >= 3:
+                    forbidden_tok_sets.append(toks)
     heldout_p = snap / "eval" / "heldout_test_programs.jsonl"
     if heldout_p.exists():
         for line in heldout_p.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 ns = _norm_en(json.loads(line).get("english", ""))
-                if ns:
+                if ns and ns not in forbidden:
                     forbidden.add(ns)
-    print(f"[sft_v2] Strict forbidden eval sentences: {len(forbidden)}", flush=True)
+                    toks = set(ns.split())
+                    if len(toks) >= 3:
+                        forbidden_tok_sets.append(toks)
+
+    # Inverted index from token -> eval sentence indices for fast near-duplicate Jaccard check
+    inv_eval_idx: dict[str, list[int]] = defaultdict(list)
+    for ei, tset in enumerate(forbidden_tok_sets):
+        for w in tset:
+            inv_eval_idx[w].append(ei)
+
+    def _is_contaminated(english: str) -> bool:
+        ns = _norm_en(english)
+        if not ns or ns in forbidden:
+            return True
+        toks = set(ns.split())
+        if len(toks) < 3:
+            return False
+        cand_counts: dict[int, int] = defaultdict(int)
+        for w in toks:
+            for ei in inv_eval_idx.get(w, ()):
+                cand_counts[ei] += 1
+        for ei, inter in cand_counts.items():
+            union = len(toks) + len(forbidden_tok_sets[ei]) - inter
+            if union > 0 and (inter / union) >= 0.75:
+                return True
+        return False
+
+    print(f"[sft_v2] Strict forbidden eval sentences: {len(forbidden)} (exact + Jaccard>=0.75)", flush=True)
 
     # 3. Load ASL-Citizen TRAIN ONLY (35 signers — ZERO val/test signers!)
     cit_train = load_parquet_clips([str(Path(VOL_MOUNT) / "asl_citizen" / "train")])
@@ -206,7 +237,7 @@ def build_and_push_sft_v2(
         prog_recs = [json.loads(l) for l in prog_file.read_text(encoding="utf-8").splitlines() if l.strip()]
         for rec in prog_recs:
             en = (rec.get("english") or "").strip()
-            if not en or _norm_en(en) in forbidden:
+            if not en or _is_contaminated(en):
                 continue
             xml = rec["asl_program"]
             dirs, spans = parse_asl_program(xml)
@@ -283,7 +314,7 @@ def build_and_push_sft_v2(
     h2s_cands = []
     for c in h2s_train:
         en = (c.get("english") or "").strip()
-        if not en or _norm_en(en) in forbidden:
+        if not en or _is_contaminated(en):
             continue
         if len(c["xy"]) > 180:  # keep <= 12s crisp clips
             continue
