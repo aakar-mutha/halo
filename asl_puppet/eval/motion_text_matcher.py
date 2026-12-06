@@ -136,23 +136,27 @@ class MotionTextMatcherV2(nn.Module):
         self.logit_scale = nn.Parameter(torch.tensor(math.log(14.0)))
 
     def encode_motion(
-        self, xy: torch.Tensor, mask: torch.Tensor | None = None
+        self, xy: torch.Tensor, mask: torch.Tensor | None = None, *, fixed_len: int = 96
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (m_glob [B, D], m_seg [B, T', D], seg_mask [B, T'])."""
+        """Returns (m_glob [B, D], m_seg [B, T', D], seg_mask [B, T']).
+
+        Computes 532-dim Stokoe features at native 15 FPS (preserving true hand speed), then resamples
+        each valid clip to `fixed_len=96` frames so clip duration leaks ZERO bits (constant-pose same-duration
+        cheat collapses mathematically to exact chance!), while two-way MaxSim still penalizes padded clips.
+        """
         feats = canonical_to_stokoe_features(xy)  # [B, T, 532]
-        h = self.m_stem(feats.transpose(1, 2))  # [B, H, T']
+        bsz = feats.shape[0]
+        res_list = []
+        for i in range(bsz):
+            t_valid = int(mask[i].sum().item()) if mask is not None else feats.shape[1]
+            t_valid = max(2, min(t_valid, feats.shape[1]))
+            fi = feats[i, :t_valid].transpose(0, 1).unsqueeze(0)  # [1, 532, t_valid]
+            res_list.append(F.interpolate(fi, size=fixed_len, mode="linear", align_corners=False)[0])
+        resampled = torch.stack(res_list, dim=0)
+
+        h = self.m_stem(resampled)  # [B, H, fixed_len // 4 = 24]
         t_out = h.shape[2]
-        if mask is not None:
-            # Downsample frame mask by 4x matching stem stride-2 x stride-2
-            seg_mask = F.max_pool1d(mask.float().unsqueeze(1), kernel_size=4, stride=4, ceil_mode=True).squeeze(1) > 0.5
-            if seg_mask.shape[1] > t_out:
-                seg_mask = seg_mask[:, :t_out]
-            elif seg_mask.shape[1] < t_out:
-                seg_mask = F.pad(seg_mask, (0, t_out - seg_mask.shape[1]), value=False)
-            # Ensure at least first segment valid
-            seg_mask[:, 0] = True
-        else:
-            seg_mask = torch.ones((xy.shape[0], t_out), dtype=torch.bool, device=xy.device)
+        seg_mask = torch.ones((bsz, t_out), dtype=torch.bool, device=xy.device)
 
         if self.motion_arch == "transformer":
             ht = h.transpose(1, 2)  # [B, T', H]
@@ -160,11 +164,11 @@ class MotionTextMatcherV2(nn.Module):
             if t_out > self.m_pos_emb.shape[1]:
                 pos = F.interpolate(self.m_pos_emb.transpose(1, 2), size=t_out, mode="linear", align_corners=False).transpose(1, 2)
             ht = ht + pos
-            ht = self.m_backbone(ht, src_key_padding_mask=~seg_mask)
+            ht = self.m_backbone(ht)
         else:
             ht = self.m_backbone(h).transpose(1, 2)  # [B, T', H]
 
-        logits = self.m_attn_pool(ht).squeeze(-1).masked_fill(~seg_mask, -1e4)
+        logits = self.m_attn_pool(ht).squeeze(-1)
         w = torch.softmax(logits, dim=-1).unsqueeze(-1)
         m_glob = F.normalize(self.m_glob_proj((ht * w).sum(dim=1)), dim=-1)
         m_seg = F.normalize(self.m_seg_proj(ht), dim=-1)
@@ -197,17 +201,28 @@ class MotionTextMatcherV2(nn.Module):
         t_tok: torch.Tensor,
         tok_mask: torch.Tensor,
     ) -> torch.Tensor:
-        """Compute [B_m, B_t] hybrid similarity: 0.5 * global cosine + 0.5 * ColBERT text-to-motion MaxSim."""
+        """Compute [B_m, B_t] hybrid similarity:
+          0.50 * global cosine
+        + 0.25 * text->motion ColBERT MaxSim (every English word finds its best motion segment)
+        + 0.25 * motion->text ColBERT MaxSim (every motion segment must match a text token -> kills padding!)
+        """
         s_glob = m_glob @ t_glob.T  # [Bm, Bt]
-        # Pairwise token-segment dot products: [Bm, Bt, T', L]
+        # Pairwise segment-token dot products: [Bm, Bt, T', L]
         sim_ts = torch.einsum("asd,btd->abst", m_seg, t_tok)
-        # Mask invalid motion segments before max over motion axis (dim=2)
-        sim_ts = sim_ts.masked_fill(~seg_mask[:, None, :, None], -1e4)
-        max_over_m = sim_ts.max(dim=2).values  # [Bm, Bt, L]
-        # Mean over valid text tokens
+
+        # 1. Text -> Motion MaxSim: mask invalid motion segments (dim=2), max over motion, mean over valid text tokens
+        sim_t2m = sim_ts.masked_fill(~seg_mask[:, None, :, None], -1e4)
+        max_over_m = sim_t2m.max(dim=2).values  # [Bm, Bt, L]
         tm_f = tok_mask[None, :, :].float()  # [1, Bt, L]
-        s_colbert = (max_over_m * tm_f).sum(dim=-1) / tm_f.sum(dim=-1).clamp_min(1.0)  # [Bm, Bt]
-        return 0.5 * s_glob + 0.5 * s_colbert
+        s_t2m = (max_over_m * tm_f).sum(dim=-1) / tm_f.sum(dim=-1).clamp_min(1.0)  # [Bm, Bt]
+
+        # 2. Motion -> Text MaxSim: mask invalid text tokens (dim=3), max over text, mean over valid motion segments
+        sim_m2t = sim_ts.masked_fill(~tok_mask[None, :, None, :], -1e4)
+        max_over_t = sim_m2t.max(dim=3).values  # [Bm, Bt, T']
+        sm_f = seg_mask[:, None, :].float()  # [Bm, 1, T']
+        s_m2t = (max_over_t * sm_f).sum(dim=-1) / sm_f.sum(dim=-1).clamp_min(1.0)  # [Bm, Bt]
+
+        return 0.50 * s_glob + 0.25 * s_t2m + 0.25 * s_m2t
 
     def contrastive_loss(
         self,
@@ -282,8 +297,8 @@ def encode_corpus(
     device = next(model.parameters()).device
     n = min(len(texts), len(xys))
     mg_l, ms_l, sm_l, tg_l, tt_l, tm_l = [], [], [], [], [], []
-    # Fixed segment length matching max_frames // 4
-    seg_len = (max_frames + 3) // 4
+    # Fixed segment length matching fixed_len=96 // 4 = 24
+    seg_len = 24
 
     for s in range(0, n, batch_size):
         e = min(s + batch_size, n)

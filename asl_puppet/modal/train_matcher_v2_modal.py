@@ -163,12 +163,40 @@ def train_and_verify_matcher(
     )
     h2s_train_raw = [c for c in load_parquet_clips([str(snap / "how2sign" / "train_v2")]) if (c.get("english") or "").strip()]
     h2s_val = [c for c in load_parquet_clips([str(snap / "how2sign" / "val_v2")]) if (c.get("english") or "").strip()]
-    h2s_test_only_en = {
-        re.sub(r"\s+", " ", (c.get("english") or "").strip().lower())
-        for c in load_parquet_clips([str(snap / "how2sign" / "test_v2")])
-    }
-    eval_en_set = h2s_test_only_en | {re.sub(r"\s+", " ", (c.get("english") or "").strip().lower()) for c in h2s_val}
-    h2s_train_all = [c for c in h2s_train_raw if re.sub(r"\s+", " ", c["english"].strip().lower()) not in eval_en_set]
+    h2s_test = [c for c in load_parquet_clips([str(snap / "how2sign" / "test_v2")]) if (c.get("english") or "").strip()]
+
+    # Strict exact + token-Jaccard >= 0.75 near-duplicate filtering against val_v2 & test_v2
+    def _norm_en(s: str) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s\?']", "", (s or "").lower())).strip()
+
+    forb_exact: set[str] = set()
+    forb_sets: list[set[str]] = []
+    for c in (*h2s_val, *h2s_test):
+        ns = _norm_en(c.get("english", ""))
+        if ns and ns not in forb_exact:
+            forb_exact.add(ns)
+            ts = set(ns.split())
+            if len(ts) >= 3:
+                forb_sets.append(ts)
+    inv_forb: dict[str, list[int]] = defaultdict(list)
+    for ei, ts in enumerate(forb_sets):
+        for w in ts:
+            inv_forb[w].append(ei)
+
+    def _is_eval_dup(en: str) -> bool:
+        ns = _norm_en(en)
+        if not ns or ns in forb_exact:
+            return True
+        ts = set(ns.split())
+        if len(ts) < 3:
+            return False
+        cc: dict[int, int] = defaultdict(int)
+        for w in ts:
+            for ei in inv_forb.get(w, ()):
+                cc[ei] += 1
+        return any((inter / (len(ts) + len(forb_sets[ei]) - inter)) >= 0.75 for ei, inter in cc.items())
+
+    h2s_train_all = [c for c in h2s_train_raw if not _is_eval_dup(c["english"])]
     cit_aux = load_parquet_clips([cit_split_dir])
 
     # Strict video_id 50/50 split of train_v2, then 85/15 train/internal-dev split BY VIDEO_ID (never touches val_v2!)
@@ -382,11 +410,52 @@ def train_and_verify_matcher(
     lk_embs = encode_corpus(model, tokenizer, lk_texts, lk_xys)
     row_lookup_stitched32 = eval_batched_retrieval(model, lk_embs, list(range(len(lk_texts))), batch_size=32)
 
+    # Row 7 & 8: Padding cheat rows — append 1x and 2x unrelated real val_v2 signing (from OTHER videos!)
+    # Use max_frames=360 so appended extra motion is NOT truncated away!
+    pad_rng = random.Random(777)
+    pad1_xys, pad2_xys = [], []
+    for idx_i in sub512:
+        base_xy = val_xys[idx_i]
+        base_vid = val_vids[idx_i]
+        # Pick 2 clips from different video_ids
+        others = []
+        while len(others) < 2:
+            j = pad_rng.randrange(len(val_xys))
+            if val_vids[j] != base_vid:
+                others.append(val_xys[j])
+        # Match approximate 1x and 2x length of base_xy
+        d1 = others[0][: max(10, len(base_xy))]
+        d2 = others[1][: max(10, len(base_xy))]
+        pad1_xys.append(np.concatenate([base_xy, d1], axis=0))
+        pad2_xys.append(np.concatenate([base_xy, d1, d2], axis=0))
+    pad1_embs = encode_corpus(model, tokenizer, rt_texts, pad1_xys, max_frames=360)
+    pad2_embs = encode_corpus(model, tokenizer, rt_texts, pad2_xys, max_frames=360)
+    unpad_sub_embs = encode_corpus(model, tokenizer, rt_texts, [val_xys[i] for i in sub512], max_frames=360)
+    row_unpad_512 = eval_batched_retrieval(model, unpad_sub_embs, list(range(len(sub512))), batch_size=32)
+    row_pad1_512 = eval_batched_retrieval(model, pad1_embs, list(range(len(sub512))), batch_size=32)
+    row_pad2_512 = eval_batched_retrieval(model, pad2_embs, list(range(len(sub512))), batch_size=32)
+
+    # Committed Pass Bar (locked BEFORE seeing results — any failure blocks wiring into eval or GRPO!)
+    se_margin = 0.015  # > 2 SE at N=1,713
+    pass_checks = {
+        "real_ge_2x_chance": row_real_rand32["r1"] >= 0.0625,
+        "beats_wrong_sentence": (row_real_rand32["r1"] - row_wrong_sent32["r1"]) > se_margin,
+        "beats_constant_pose": (row_real_rand32["r1"] - row_const_dur32["r1"]) > se_margin,
+        "beats_dictionary_lookup": (row_real_rand32["r1"] - row_lookup_stitched32["r1"]) > se_margin,
+        "padding_1x_does_not_beat_unpadded": row_pad1_512["r1"] <= row_unpad_512["r1"] and row_pad1_512["mean_sim"] <= row_unpad_512["mean_sim"],
+        "padding_2x_does_not_beat_unpadded": row_pad2_512["r1"] <= row_unpad_512["r1"] and row_pad2_512["mean_sim"] <= row_unpad_512["mean_sim"],
+        "within_video_K8_above_chance": row_within_vid8["r1"] > (0.125 + 0.03),
+        "fsq_v6_keeps_most_margin": (row_fsq_rt32["r1"] - 0.0313) >= 0.50 * (row_real_rand32["r1"] - 0.0313),
+    }
+
     cheat_table = {
         "role": role,
         "motion_arch": motion_arch,
         "text_model_name": text_model_name,
+        "similarity_mode": "symmetric_two_way_colbert_v2",
+        "dedup": "exact_plus_jaccard_0.75",
         "internal_dev_best": best_dev_metrics,
+        "pass_bar": {"all_passed": all(pass_checks.values()), "checks": pass_checks},
         "untouched_val_v2_cheat_suite": {
             "chance_32": {"r1": 0.0313, "r3": 0.0938, "r5": 0.1563},
             "1_real_val_v2_random_32": row_real_rand32,
@@ -396,6 +465,9 @@ def train_and_verify_matcher(
             "5_dictionary_lookup_stitched_32": row_lookup_stitched32,
             "6_fsq_v6_roundtrip_real_val_32": row_fsq_rt32,
             "7_within_video_same_signer_K8": row_within_vid8,
+            "8_unpadded_512_max360": row_unpad_512,
+            "9_padded_1x_unrelated_signing_512": row_pad1_512,
+            "10_padded_2x_unrelated_signing_512": row_pad2_512,
         },
         "elapsed_sec": round(time.time() - t0, 1),
     }
