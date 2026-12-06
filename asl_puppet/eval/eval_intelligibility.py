@@ -54,6 +54,13 @@ from asl_puppet.data.pose_schema import (
     extract_facial_nmm,
 )
 from asl_puppet.eval.eval_asl_model import generate_completions_hf, generate_completions_vllm
+from asl_puppet.eval.motion_text_matcher import (
+    MATCHER_V2_CHANCE_32,
+    MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1,
+    MATCHER_V2_RL_REWARD_HUMAN_VAL_R1,
+    eval_penalized_length_matched_retrieval,
+    load_matcher_checkpoint,
+)
 from asl_puppet.eval.sign_recognizer import load_recognizer_checkpoint
 from asl_puppet.synthesis.sign_composer import NMMSpan, SignComposerEngine, SignDirective, normalize_gloss_key, parse_asl_program
 from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
@@ -127,6 +134,17 @@ def prompt_sentence_asl(english: str) -> list[dict[str, str]]:
                 "followed by <interleaved_motion> sign-by-sign motion codes:\n"
                 f"{english.strip()}"
             ),
+        },
+    ]
+
+
+def prompt_fluent_sentence(english: str) -> list[dict[str, str]]:
+    """Exact SFT Task 4 fluent continuous ASL prompt (matches `build_interleaved_sft_modal.py` verbatim!)."""
+    return [
+        {"role": "system", "content": ASL_V2_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": f"Translate into continuous ASL gloss, NMM, and 5 Hz motion codes:\n{english.strip()}",
         },
     ]
 
@@ -550,14 +568,15 @@ def _bootstrap_ci(vals: list[float], *, n_resamples: int = 1000, seed: int = 42)
 
 
 def _bootstrap_headline_ci(
-    sent_vals: list[float],
+    sent_pen_hits: list[float],
     rev_hits: list[float],
     iso_scores: list[float],
     *,
+    human_val_r1: float = MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1,
     n_resamples: int = 1000,
     seed: int = 42,
 ) -> tuple[float, float]:
-    """Compute a real 1,000-resample bootstrap 95% CI directly on the 3-pillar Headline Score (30/35/35)."""
+    """Compute a real 1,000-resample bootstrap 95% CI directly on the locked v6 3-pillar Headline Score (40/30/30)."""
     rng = np.random.default_rng(seed)
 
     def _boot(vals: list[float]) -> np.ndarray:
@@ -566,10 +585,11 @@ def _bootstrap_headline_ci(
         a = np.asarray(vals, dtype=np.float64)
         return a[rng.integers(0, len(a), size=(n_resamples, len(a)))].mean(axis=1)
 
-    b_sent = _boot(sent_vals)
+    b_sent_raw = _boot(sent_pen_hits)
+    b_sent_norm = np.clip((b_sent_raw - MATCHER_V2_CHANCE_32) / max(human_val_r1 - MATCHER_V2_CHANCE_32, 1e-4), 0.0, 1.0)
     b_rev = _boot(rev_hits)
     b_iso = _boot(iso_scores)
-    b_head = 0.30 * b_sent + 0.35 * b_rev + 0.35 * b_iso
+    b_head = 0.40 * b_sent_norm + 0.30 * b_rev + 0.30 * b_iso
     lo, hi = np.percentile(b_head, [2.5, 97.5])
     return round(float(lo), 4), round(float(hi), 4)
 
@@ -590,6 +610,8 @@ def _clip_kinematic_sig(xy: np.ndarray, t_fixed: int = 12) -> np.ndarray:
 def run_word_lookup_baseline(
     eval_judge: torch.nn.Module,
     judge_vocab: list[str],
+    matcher_judge: torch.nn.Module,
+    matcher_judge_tok: Any,
     train_cit_clips: list[dict[str, Any]],
     letter_prototypes: dict[str, Any],
     sent_clips: list[dict[str, Any]],
@@ -598,13 +620,7 @@ def run_word_lookup_baseline(
     *,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """HONEST, STRONG Word-Lookup + Rule-NMM + 1-NN Reverse-Reading Baseline (zero artificial handicapping!).
-
-    Gives a non-LLM lookup script every fair advantage it could actually use without translation ability:
-      1. Content word -> train exemplar -> SignComposerEngine
-      2. Rule-based NMM spans from `infer_linguistic_nmm_hint(english)` applied via SignComposer facial overlays
-      3. Real 1-NN reverse sign reader over `asl_citizen/train` clip signatures!
-    """
+    """HONEST, STRONG Word-Lookup + Rule-NMM + 1-NN Reverse-Reading Baseline scored under locked v6 weights (40/30/30)."""
     by_gloss: dict[str, list[np.ndarray]] = defaultdict(list)
     nn_sigs: list[np.ndarray] = []
     nn_glosses: list[str] = []
@@ -618,8 +634,9 @@ def run_word_lookup_baseline(
     composer = SignComposerEngine(sign_bank=sign_bank, letter_prototypes=letter_prototypes, fps=15.0)
     rng = np.random.default_rng(seed)
 
-    # 1. Lookup on sentences WITH rule-based NMM spans (honest upper bound for non-LLM script!)
-    sent_scores, sent_lens, sent_caps, sent_p, sent_r, sent_xys = [], [], [], [], [], []
+    # 1. Lookup on sentences WITH rule-based NMM spans, scored by Matcher v2 Eval Judge (length-matched 32-way + duration guard!)
+    sent_spot_scores, sent_lens, sent_caps, sent_p, sent_r, sent_xys = [], [], [], [], [], []
+    sent_texts = [c["english"] for c in sent_clips]
     for c in sent_clips:
         dirs = [SignDirective(gloss=g, kind="LEX") for g in c["ref_content_glosses"]]
         hint = infer_linguistic_nmm_hint(c.get("english", "")).lower()
@@ -633,11 +650,15 @@ def run_word_lookup_baseline(
         xy = composer.compose(dirs, spans, rng=rng, smooth_final=True)["xy"]
         sent_xys.append(xy)
         sp = blind_spot_sentence_f1(eval_judge, judge_vocab, xy, c["ref_content_glosses"])
-        sent_scores.append(sp["recall_len_top1"])
+        sent_spot_scores.append(sp["recall_len_top1"])
         sent_lens.append(sp["length_penalty"])
         sent_caps.append(sp["extra_cap"])
         sent_p.append(xy)
         sent_r.append(c["xy"])
+    sent_match = eval_penalized_length_matched_retrieval(
+        matcher_judge, matcher_judge_tok, sent_texts, sent_xys,
+        human_val_r1=MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1, batch_size=32, seed=seed,
+    )
     s_perm = trajectory_permutation_audit(sent_p, sent_r, n_samples=100)
     nmm_b = compute_non_neutral_physical_nmm_f1(sent_xys, [str(c.get("nmm_tag", "neutral")) for c in sent_clips])
 
@@ -664,19 +685,20 @@ def run_word_lookup_baseline(
     i_perm = trajectory_permutation_audit(iso_p, iso_r, n_samples=100)
 
     iso_s = 0.5 * (i_recog["recognizer_top1"] + i_recog["recognizer_top5"])
-    # Locked v5 3-pillar Headline: 30% Sentence Spotting + 35% Reverse Reading + 35% Isolated Production (Perm & NMM diagnostic only)
-    head = 0.30 * float(np.mean(sent_scores)) + 0.35 * rev_acc + 0.35 * iso_s
-    head_ci = _bootstrap_headline_ci(sent_scores, rev_hits_b, i_recog["per_clip_scores"], seed=seed)
+    # Locked v6 3-pillar Headline: 40% Fluent Continuous Sentence Retrieval (normalized) + 30% Reverse Reading + 30% Isolated Production
+    head = 0.40 * sent_match["normalized_fluent_score"] + 0.30 * rev_acc + 0.30 * iso_s
+    head_ci = _bootstrap_headline_ci(sent_match["per_item_pen_hits"], rev_hits_b, i_recog["per_clip_scores"], seed=seed)
     return {
         "headline_sign_intelligibility": round(float(head), 5),
         "headline_ci95": list(head_ci),
-        "sentence_blind_spot_recall_len_top1": round(float(np.mean(sent_scores)), 4),
-        "sentence_mean_length_penalty": round(float(np.mean(sent_lens)), 4),
-        "sentence_mean_extra_cap": round(float(np.mean(sent_caps)), 4),
+        "sentence_fluent_matcher_v2": {k: v for k, v in sent_match.items() if k != "per_item_pen_hits"},
         "reverse_sign_reading_1nn_top1": round(rev_acc, 4),
         "isolated_top1": i_recog["recognizer_top1"],
         "isolated_top5": i_recog["recognizer_top5"],
         "isolated_avg_top1_top5": round(float(iso_s), 4),
+        "diagnostic_dict_spot_recall_len_top1": round(float(np.mean(sent_spot_scores)), 4),
+        "diagnostic_dict_spot_len_pen": round(float(np.mean(sent_lens)), 4),
+        "diagnostic_dict_spot_extra_cap": round(float(np.mean(sent_caps)), 4),
         "diagnostic_how2sign_perm_centered_r1": s_perm["centered_r1"],
         "diagnostic_asl_citizen_perm_centered_r1": i_perm["centered_r1"],
         "diagnostic_nmm": nmm_b,
@@ -700,13 +722,25 @@ def parse_args() -> argparse.Namespace:
         default="eval/asl_citizen_recognizer_v3_k2731/asl_citizen_recognizer.pt",
         help="RL reward listener (trained on train signers) logged alongside Eval Judge to detect reward hacking.",
     )
+    p.add_argument(
+        "--matcher-eval-judge-dir",
+        type=str,
+        default="eval/matcher_v2_eval_judge",
+        help="Disjoint Continuous ASL Matcher v2 Eval Judge (Half B video_ids, Transformer+BGE).",
+    )
+    p.add_argument(
+        "--matcher-rl-reward-dir",
+        type=str,
+        default="eval/matcher_v2_rl_reward",
+        help="Disjoint Continuous ASL Matcher v2 RL Reward (Half A video_ids, DilatedResNet+MiniLM) logged for hacking tripwire.",
+    )
     p.add_argument("--run-lookup-baseline", action="store_true", help="Also run the empirical word-by-word lookup baseline.")
     p.add_argument("--lookup-only", action="store_true", help="Skip LLM generation and run ONLY the empirical word-lookup baseline.")
     p.add_argument("--backend", choices=["auto", "vllm", "hf"], default="auto")
     p.add_argument("--batch-size", type=int, default=16)
-    p.add_argument("--n-isolated", type=int, default=120)
-    p.add_argument("--n-sentences", type=int, default=120)
-    p.add_argument("--n-reverse", type=int, default=120)
+    p.add_argument("--n-isolated", type=int, default=150)
+    p.add_argument("--n-sentences", type=int, default=128)
+    p.add_argument("--n-reverse", type=int, default=100)
     p.add_argument("--temperature", type=float, default=0.4)
     p.add_argument("--top-p", type=float, default=0.92)
     p.add_argument("--seed", type=int, default=42)
@@ -728,6 +762,10 @@ def main() -> None:
         args.tokenizer_repo_path,
         args.eval_judge_repo_path,
         args.reward_listener_repo_path,
+        f"{args.matcher_eval_judge_dir}/*",
+        f"{args.matcher_eval_judge_dir}/text_tokenizer/*",
+        f"{args.matcher_rl_reward_dir}/*",
+        f"{args.matcher_rl_reward_dir}/text_tokenizer/*",
         "asl_citizen/val/*.parquet",
         "how2sign/test_v2/*.parquet",
     ]
@@ -754,6 +792,11 @@ def main() -> None:
     rl_pt = snap / args.reward_listener_repo_path
     if rl_pt.exists():
         reward_listener, reward_vocab, _ = load_recognizer_checkpoint(rl_pt, device=device)
+
+    matcher_judge, matcher_judge_tok, _ = load_matcher_checkpoint(snap / args.matcher_eval_judge_dir, device=device)
+    matcher_rl, matcher_rl_tok = None, None
+    if (snap / args.matcher_rl_reward_dir / "matcher_v2.pt").exists():
+        matcher_rl, matcher_rl_tok, _ = load_matcher_checkpoint(snap / args.matcher_rl_reward_dir, device=device)
 
     norm_to_ids: dict[str, list[int]] = {}
     for i, g in enumerate(judge_vocab):
@@ -795,18 +838,23 @@ def main() -> None:
         train_cit = load_parquet_clips([str(snap / "asl_citizen" / "train")])
         fs_protos = json.loads((snap / "fingerspelling" / "letter_prototypes.json").read_text(encoding="utf-8"))["prototypes"]
         lookup_res = run_word_lookup_baseline(
-            eval_judge, judge_vocab, train_cit, fs_protos, sent_clips, iso_clips, rev_clips, seed=args.seed
+            eval_judge, judge_vocab, matcher_judge, matcher_judge_tok, train_cit, fs_protos, sent_clips, iso_clips, rev_clips, seed=args.seed
         )
         summary = {
-            "schema": "asl_puppet.hardened_intelligibility.v5",
+            "schema": "asl_puppet.hardened_intelligibility.v6",
             "model": "word_lookup_1nn_baseline",
             "seed": args.seed,
             "eval_judge_repo_path": args.eval_judge_repo_path,
+            "matcher_eval_judge_dir": args.matcher_eval_judge_dir,
             "headline_weights": {
-                "sentence_blind_spot_recall_len_top1": 0.30,
-                "reverse_sign_reading_unseen_signers_top1": 0.35,
-                "isolated_production_disjoint_judge_avg": 0.35,
-                "diagnostic_only_zero_weight": ["permutation_audit_100x100", "text_cue_physical_nmm_how2sign"],
+                "sentence_fluent_matcher_v2_normalized": 0.40,
+                "reverse_sign_reading_unseen_signers_top1": 0.30,
+                "isolated_production_disjoint_judge_avg": 0.30,
+                "diagnostic_only_zero_weight": [
+                    "dictionary_sign_blind_spotting",
+                    "permutation_audit_100x100",
+                    "text_cue_physical_nmm_how2sign",
+                ],
             },
             "headline_sign_intelligibility": lookup_res["headline_sign_intelligibility"],
             "headline_ci95": lookup_res["headline_ci95"],
@@ -814,7 +862,7 @@ def main() -> None:
             "total_sec": round(time.time() - t0, 1),
         }
         (args.output_dir / "intelligibility_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print("\n=== LOCKED v5 WORD-LOOKUP BASELINE SUMMARY ===", flush=True)
+        print("\n=== LOCKED v6 WORD-LOOKUP BASELINE SUMMARY ===", flush=True)
         print(json.dumps(summary, indent=2), flush=True)
         return
 
@@ -824,9 +872,10 @@ def main() -> None:
         all_prompts.append(prompt_isolated_sign(normalize_gloss_key(c["gloss"])))
     iso_end = len(all_prompts)
 
+    # Fluent continuous ASL prompt (exact SFT Task 4 format!)
     sent_start = len(all_prompts)
     for c in sent_clips:
-        all_prompts.append(prompt_sentence_asl(c["english"]))
+        all_prompts.append(prompt_fluent_sentence(c["english"]))
     sent_end = len(all_prompts)
 
     rev_start = len(all_prompts)
@@ -959,9 +1008,36 @@ def main() -> None:
     mcq_hits = sum(1 for (_, ans), comp in zip(_GENERAL_MCQS, mcq_comps, strict=True) if _extract_mcq_letter_strict(comp) == ans)
     mcq_acc = mcq_hits / len(_GENERAL_MCQS)
 
-    # Locked v5 3-Pillar Headline (0..1, strictly bounded):
-    #   30% Sentence Blind-Spot `recall_len_top1` (with `extra_cap`) + 35% Unseen Reverse Reading Top-1 + 35% Isolated Production (Top-1/Top-5 avg).
-    #   Permutation audit (real human cross-signer ceiling 3.4% / 1.5%) and physical NMM (real human excess 0.014) are diagnostic-only (0% weight).
+    # Primary Fluent Continuous Sentence Matcher v2 Eval Judge (length-matched 32-way x duration guard, normalized [0.0313, 0.1586]!)
+    sent_texts_eval = [c["english"] for c in sent_clips]
+    sent_match_judge = eval_penalized_length_matched_retrieval(
+        matcher_judge,
+        matcher_judge_tok,
+        sent_texts_eval,
+        sent_decoded_xys,
+        human_val_r1=MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1,
+        batch_size=32,
+        seed=args.seed,
+    )
+    sent_match_rl = (
+        eval_penalized_length_matched_retrieval(
+            matcher_rl,
+            matcher_rl_tok,
+            sent_texts_eval,
+            sent_decoded_xys,
+            human_val_r1=MATCHER_V2_RL_REWARD_HUMAN_VAL_R1,
+            batch_size=32,
+            seed=args.seed,
+        )
+        if matcher_rl is not None
+        else None
+    )
+
+    # Locked v6 3-Pillar Headline (0..1, strictly bounded, ALL 3 pillars real-human-verified!):
+    #   40% Fluent Continuous Sentence Retrieval (normalized penalized length-matched 32-way R@1 on Matcher v2 Eval Judge)
+    # + 30% Unseen-Signer Reverse Sign Reading Top-1 (2,731 classes, asl_citizen/val)
+    # + 30% Unseen-Signer Isolated Sign Production (9/2/6 Judge Top-1/Top-5 avg, asl_citizen/val)
+    sent_fluent_norm = float(sent_match_judge["normalized_fluent_score"])
     sent_primary_mean = float(np.mean(sent_spot_primary_vals)) if sent_spot_primary_vals else 0.0
     sent_f1_top1_mean = float(np.mean(sent_f1_top1_vals)) if sent_f1_top1_vals else 0.0
     sent_f1_top5_mean = float(np.mean(sent_f1_vals)) if sent_f1_vals else 0.0
@@ -973,15 +1049,16 @@ def main() -> None:
     iso_score = 0.5 * (iso_recog["recognizer_top1"] + iso_recog["recognizer_top5"])
     headline = float(
         np.clip(
-            0.30 * sent_primary_mean + 0.35 * rev_acc + 0.35 * iso_score,
+            0.40 * sent_fluent_norm + 0.30 * rev_acc + 0.30 * iso_score,
             0.0,
             1.0,
         )
     )
     headline_ci = _bootstrap_headline_ci(
-        sent_spot_primary_vals,
+        sent_match_judge["per_item_pen_hits"],
         rev_hits_list,
         iso_recog["per_clip_scores"],
+        human_val_r1=MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1,
         seed=args.seed,
     )
 
@@ -990,45 +1067,52 @@ def main() -> None:
         train_cit = load_parquet_clips([str(snap / "asl_citizen" / "train")])
         fs_protos = json.loads((snap / "fingerspelling" / "letter_prototypes.json").read_text(encoding="utf-8"))["prototypes"]
         lookup_res = run_word_lookup_baseline(
-            eval_judge, judge_vocab, train_cit, fs_protos, sent_clips, iso_clips, rev_clips, seed=args.seed
+            eval_judge, judge_vocab, matcher_judge, matcher_judge_tok, train_cit, fs_protos, sent_clips, iso_clips, rev_clips, seed=args.seed
         )
 
     summary = {
-        "schema": "asl_puppet.hardened_intelligibility.v5",
+        "schema": "asl_puppet.hardened_intelligibility.v6",
         "headline_weights": {
-            "sentence_blind_spot_recall_len_top1": 0.30,
-            "reverse_sign_reading_unseen_signers_top1": 0.35,
-            "isolated_production_disjoint_judge_avg": 0.35,
-            "diagnostic_only_zero_weight": ["permutation_audit_100x100", "text_cue_physical_nmm_how2sign"],
+            "sentence_fluent_matcher_v2_normalized": 0.40,
+            "reverse_sign_reading_unseen_signers_top1": 0.30,
+            "isolated_production_disjoint_judge_avg": 0.30,
+            "diagnostic_only_zero_weight": [
+                "dictionary_sign_blind_spotting",
+                "permutation_audit_100x100",
+                "text_cue_physical_nmm_how2sign",
+            ],
         },
         "real_human_val_ceilings": {
+            "sentence_fluent_matcher_v2_eval_judge_len_matched_r1": MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1,
+            "sentence_fluent_matcher_v2_rl_reward_len_matched_r1": MATCHER_V2_RL_REWARD_HUMAN_VAL_R1,
             "isolated_production_asl_citizen_val_avg_top1_top5": 0.6889,
             "reverse_reading_judge_on_val": 0.5627,
-            "sentence_spotting_real_fast_how2sign_val_domain_note": 0.0062,
-            "perm_audit_asl_citizen_val_cross_signer": 0.034,
-            "perm_audit_how2sign_diff_video": 0.015,
-            "nmm_excess_real_how2sign_val": 0.014,
         },
         "model": args.model,
         "seed": args.seed,
         "backend": backend,
         "eval_judge_repo_path": args.eval_judge_repo_path,
+        "matcher_eval_judge_dir": args.matcher_eval_judge_dir,
         "headline_sign_intelligibility": round(headline, 5),
         "headline_ci95": list(headline_ci),
         "sentence_english_to_motion": {
             "n_sentences": len(sent_clips),
             "decodable_rate": round(sum(x is not None for x in sent_decoded_xys) / max(len(sent_clips), 1), 4),
-            "blind_spot_recall_len_top1_eval_judge": round(sent_primary_mean, 4),
-            "blind_spot_recall_len_top1_ci95": list(_bootstrap_ci(sent_spot_primary_vals, seed=args.seed)),
-            "mean_length_penalty": round(float(np.mean(sent_len_pen_vals)), 4) if sent_len_pen_vals else 0.0,
-            "mean_extra_cap": round(float(np.mean(sent_extra_cap_vals)), 4) if sent_extra_cap_vals else 0.0,
-            "blind_spot_f1_top1_diagnostic": round(sent_f1_top1_mean, 4),
-            "blind_spot_f1_top5_diagnostic": round(sent_f1_top5_mean, 4),
-            "blind_spot_recall_top1": round(float(np.mean(sent_rec1_vals)), 4),
-            "blind_spot_recall_top5": round(float(np.mean(sent_rec5_vals)), 4),
-            "blind_spot_precision_top1_diagnostic": round(float(np.mean(sent_prec1_vals)), 4),
-            "blind_spot_recall_len_top1_reward_listener": round(rl_primary_mean, 4) if reward_listener is not None else None,
-            "reward_vs_judge_gap_track_delta_from_sft": round(rl_primary_mean - sent_primary_mean, 4) if reward_listener is not None else None,
+            "fluent_matcher_v2_eval_judge": {k: v for k, v in sent_match_judge.items() if k != "per_item_pen_hits"},
+            "fluent_matcher_v2_rl_reward": {k: v for k, v in sent_match_rl.items() if k != "per_item_pen_hits"} if sent_match_rl else None,
+            "matcher_reward_vs_judge_gap_track_delta_from_sft": (
+                round(sent_match_rl["penalized_len_matched_r1"] - sent_match_judge["penalized_len_matched_r1"], 4)
+                if sent_match_rl is not None
+                else None
+            ),
+            "diagnostic_dict_spot_recall_len_top1": round(sent_primary_mean, 4),
+            "diagnostic_dict_spot_f1_top1": round(sent_f1_top1_mean, 4),
+            "diagnostic_dict_spot_f1_top5": round(sent_f1_top5_mean, 4),
+            "diagnostic_dict_spot_recall_top1": round(float(np.mean(sent_rec1_vals)), 4),
+            "diagnostic_dict_spot_precision_top1": round(float(np.mean(sent_prec1_vals)), 4),
+            "diagnostic_dict_spot_len_pen": round(float(np.mean(sent_len_pen_vals)), 4) if sent_len_pen_vals else 0.0,
+            "diagnostic_dict_spot_extra_cap": round(float(np.mean(sent_extra_cap_vals)), 4) if sent_extra_cap_vals else 0.0,
+            "diagnostic_dict_spot_reward_listener": round(rl_primary_mean, 4) if reward_listener is not None else None,
             "program_valid_rate": round(float(np.mean([x["valid_program"] for x in prog_scores])), 4),
             "program_lexicon_strict_rate": round(float(np.mean([x["lexicon_grounding_rate"] for x in prog_scores])), 4),
             "program_wh_final_acc": round(float(np.mean([x["wh_final_ok"] for x in prog_scores])), 4),

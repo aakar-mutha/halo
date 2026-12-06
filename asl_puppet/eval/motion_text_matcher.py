@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -453,4 +454,199 @@ def eval_within_video_retrieval(
         "mean_group_len_spread_frames": round(float(np.mean(len_spreads)), 1) if len_spreads else 0.0,
         "n_clips": total,
         "n_groups": n_groups,
+    }
+
+
+# =============================================================================
+# Duration Guard (fitted strictly on How2Sign train_v2, N=30,804 — zero val/test leakage!)
+# =============================================================================
+
+_DUR_STOPWORDS = {
+    "a", "an", "the", "is", "are", "am", "was", "were", "be", "been", "being",
+    "to", "of", "in", "on", "at", "by", "for", "with", "as", "it", "its",
+    "this", "that", "these", "those", "so", "or", "and", "but", "if", "then",
+    "than", "just", "really", "very", "um", "uh",
+}
+
+# Exact How2Sign val_v2 ceilings for locked v6 normalization (eval_judge length-matched 32-way R@1)
+MATCHER_V2_CHANCE_32 = 1.0 / 32.0  # 0.03125
+MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1 = 0.1586
+MATCHER_V2_RL_REWARD_HUMAN_VAL_R1 = 0.2049
+
+
+def count_content_words(english: str) -> int:
+    toks = re.findall(r"[a-z0-9']+", (english or "").lower())
+    return max(1, sum(1 for t in toks if t not in _DUR_STOPWORDS))
+
+
+def expected_frames_for_english(english: str) -> float:
+    """Expected 15-FPS clip duration (frames) fitted strictly on How2Sign train_v2 (8.264 * n_content - 0.4)."""
+    nc = count_content_words(english)
+    return float(max(12.0, 8.264 * nc - 0.4))
+
+
+def duration_penalty(actual_frames: int, expected_frames: float) -> float:
+    """Two-sided duration guard: 1.0 within [0.5x, 2.0x] expected frames; linear decay outside."""
+    if actual_frames < 3:
+        return 0.0
+    ratio = actual_frames / max(expected_frames, 12.0)
+    if ratio < 0.5:
+        return float(max(0.0, ratio / 0.5))
+    if ratio > 2.0:
+        return float(max(0.0, 2.0 / ratio))
+    return 1.0
+
+
+@torch.no_grad()
+def eval_penalized_length_matched_retrieval(
+    model: MotionTextMatcherV2,
+    tokenizer: Any,
+    texts: list[str],
+    xys: list[np.ndarray | None],
+    *,
+    human_val_r1: float = MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1,
+    batch_size: int = 32,
+    max_frames: int = 360,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Primary v6 Fluent Sentence evaluator: length-matched 32-way retrieval x two-sided duration guard.
+
+    - Non-decodable clips (None or <3 frames) receive 0.0 penalized hit.
+    - Length-matched batches sort sentences by expected English duration (using prompt text only, so
+      batch grouping is IDENTICAL across Base, Lookup, SFT, and GRPO!).
+    - Normalizes penalized R@1 against real-human val_v2 ceiling: clip((pen_r1 - 0.0313) / (human - 0.0313), 0, 1).
+    """
+    n = min(len(texts), len(xys))
+    if n < batch_size:
+        return {
+            "raw_len_matched_r1": 0.0,
+            "raw_random_r1": 0.0,
+            "penalized_len_matched_r1": 0.0,
+            "normalized_fluent_score": 0.0,
+            "mean_dur_pen": 0.0,
+            "mean_duration_ratio": 0.0,
+            "mean_sim": 0.0,
+            "per_item_pen_hits": [0.0] * n,
+            "n_evaluated": n,
+        }
+
+    device = next(model.parameters()).device
+    valid_flags = [xy is not None and len(xy) >= 3 for xy in xys[:n]]
+    safe_xys = [xy if (xy is not None and len(xy) >= 3) else np.zeros((4, 123, 2), dtype=np.float32) for xy in xys[:n]]
+    embs = encode_corpus(model, tokenizer, texts[:n], safe_xys, max_frames=max_frames)
+
+    # Sort strictly by prompt expected length so batch grouping is model-independent and length-matched!
+    exp_lens = [expected_frames_for_english(t) for t in texts[:n]]
+    len_order = list(np.argsort(exp_lens).astype(int))
+    rand_order = list(range(n))
+    random.Random(seed).shuffle(rand_order)
+
+    def _run_order(order: list[int]) -> tuple[float, float, list[float], list[float], list[float], float]:
+        raw_hits, pen_hits, d_pens, d_ratios, sims = [], [], [], [], []
+        for s in range(0, len(order) - batch_size + 1, batch_size):
+            idx = order[s : s + batch_size]
+            sim = model.similarity_matrix(
+                embs["m_glob"][idx].to(device),
+                embs["m_seg"][idx].to(device),
+                embs["seg_mask"][idx].to(device),
+                embs["t_glob"][idx].to(device),
+                embs["t_tok"][idx].to(device),
+                embs["tok_mask"][idx].to(device),
+            ).cpu()
+            # Invalid/non-decodable motion rows get -1e4 so they never win by tie-breaking
+            for k, orig_i in enumerate(idx):
+                if not valid_flags[orig_i]:
+                    sim[k, :] = -1e4
+            preds = sim.argmax(dim=-1)
+            for k, orig_i in enumerate(idx):
+                if not valid_flags[orig_i]:
+                    raw_hits.append(0.0)
+                    pen_hits.append(0.0)
+                    d_pens.append(0.0)
+                    d_ratios.append(0.0)
+                    sims.append(0.0)
+                else:
+                    act_f = len(xys[orig_i])
+                    ef = exp_lens[orig_i]
+                    dp = duration_penalty(act_f, ef)
+                    hit = 1.0 if int(preds[k]) == k else 0.0
+                    raw_hits.append(hit)
+                    pen_hits.append(hit * dp)
+                    d_pens.append(dp)
+                    d_ratios.append(act_f / max(ef, 12.0))
+                    sims.append(float(sim[k, k].item()))
+        return (
+            float(np.mean(raw_hits)) if raw_hits else 0.0,
+            float(np.mean(pen_hits)) if pen_hits else 0.0,
+            pen_hits,
+            d_pens,
+            d_ratios,
+            float(np.mean(sims)) if sims else 0.0,
+        )
+
+    raw_len_r1, pen_len_r1, pen_hits, d_pens, d_ratios, mean_sim = _run_order(len_order)
+    raw_rand_r1, _, _, _, _, _ = _run_order(rand_order)
+    norm_score = float(np.clip((pen_len_r1 - MATCHER_V2_CHANCE_32) / max(human_val_r1 - MATCHER_V2_CHANCE_32, 1e-4), 0.0, 1.0))
+    return {
+        "raw_len_matched_r1": round(raw_len_r1, 4),
+        "raw_random_r1": round(raw_rand_r1, 4),
+        "penalized_len_matched_r1": round(pen_len_r1, 4),
+        "normalized_fluent_score": round(norm_score, 4),
+        "human_val_r1_anchor": human_val_r1,
+        "mean_dur_pen": round(float(np.mean(d_pens)), 4) if d_pens else 0.0,
+        "mean_duration_ratio": round(float(np.mean(d_ratios)), 4) if d_ratios else 0.0,
+        "mean_sim": round(mean_sim, 4),
+        "per_item_pen_hits": pen_hits,
+        "n_evaluated": len(pen_hits),
+    }
+
+
+@torch.no_grad()
+def score_contrastive_length_matched_reward(
+    model: MotionTextMatcherV2,
+    xy: np.ndarray,
+    prompt_idx: int,
+    pool_t_glob: torch.Tensor,
+    pool_t_tok: torch.Tensor,
+    pool_tok_mask: torch.Tensor,
+    pool_exp_lens: list[float],
+    *,
+    n_distractors: int = 31,
+    max_frames: int = 360,
+) -> dict[str, float]:
+    """Contrastive length-matched GRPO reward: softmax prob + reciprocal rank among 31 length-matched distractors x duration guard."""
+    if len(xy) < 3:
+        return {"reward": 0.0, "prob": 0.0, "rank": float(n_distractors + 1), "dur_pen": 0.0}
+    device = next(model.parameters()).device
+    target_len = pool_exp_lens[prompt_idx]
+    # Select 31 distractors with closest expected sentence length (strictly excluding prompt_idx)
+    cands = sorted((abs(pool_exp_lens[j] - target_len), j) for j in range(len(pool_exp_lens)) if j != prompt_idx)
+    dist_idxs = [j for _, j in cands[:n_distractors]]
+    eval_idxs = [prompt_idx, *dist_idxs]
+
+    tl = min(len(xy), max_frames)
+    arr = np.zeros((1, max(tl, 4), 123, 2), dtype=np.float32)
+    msk = np.zeros((1, max(tl, 4)), dtype=np.bool_)
+    arr[0, :tl] = xy[:tl]
+    msk[0, :tl] = True
+    mg, ms, sm = model.encode_motion(torch.from_numpy(arr).to(device), torch.from_numpy(msk).to(device))
+    sim = model.similarity_matrix(
+        mg,
+        ms,
+        sm,
+        pool_t_glob[eval_idxs].to(device),
+        pool_t_tok[eval_idxs].to(device),
+        pool_tok_mask[eval_idxs].to(device),
+    )[0]  # [1 + n_distractors]
+    scale = model.logit_scale.exp().clamp(4.0, 40.0)
+    probs = torch.softmax(scale * sim, dim=-1)
+    p0 = float(probs[0].item())
+    rank = 1 + int((sim[1:] > sim[0]).sum().item())
+    dp = duration_penalty(len(xy), target_len)
+    rew = dp * (0.60 * p0 + 0.40 * (1.0 / rank))
+    return {
+        "reward": round(float(np.clip(rew, 0.0, 1.0)), 5),
+        "prob": round(p0, 5),
+        "rank": float(rank),
+        "dur_pen": round(dp, 4),
     }

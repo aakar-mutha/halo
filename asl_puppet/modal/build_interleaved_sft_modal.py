@@ -70,7 +70,9 @@ def _get_hf_token() -> str:
 )
 def build_and_push_sft_v2(
     tokenizer_tag: str = "fsq_v6_full",
+    mode: str = "v2",
     compose_repeats: int = 3,
+    max_stitched_rows: int = 0,
     max_reverse_rows: int = 16000,
     max_h2s_rows: int = 8000,
     replay_ratio: float = 0.20,
@@ -99,6 +101,12 @@ def build_and_push_sft_v2(
     device = torch.device("cuda")
     vol.reload()
     tok = _get_hf_token()
+    target_repo = "iamaakar/asl-puppet-sft-v3" if mode == "fluent_v3" else NEW_SFT_REPO
+    if mode == "fluent_v3":
+        # Fluent SFT v3: ALL ~30k real How2Sign train_v2 sentences + keep isolated & reverse + cut stitched to small minority!
+        compose_repeats = 1
+        max_stitched_rows = max_stitched_rows if max_stitched_rows > 0 else 2000
+        max_h2s_rows = 40000  # include all deduped How2Sign train_v2 clips (~30k)
 
     # 1. Load FSQ v6 tokenizer
     tok_pt = Path(VOL_MOUNT) / "tokenizer" / tokenizer_tag / "fsq_tokenizer.pt"
@@ -235,6 +243,7 @@ def build_and_push_sft_v2(
     prog_file = snap / "glosses" / "nebius_asl_programs_train_10k.jsonl"
     if prog_file.exists():
         prog_recs = [json.loads(l) for l in prog_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rng.shuffle(prog_recs)
         for rec in prog_recs:
             en = (rec.get("english") or "").strip()
             if not en or _is_contaminated(en):
@@ -278,6 +287,10 @@ def build_and_push_sft_v2(
                     }
                 )
                 n_sent += 1
+                if max_stitched_rows > 0 and n_sent >= max_stitched_rows:
+                    break
+            if max_stitched_rows > 0 and n_sent >= max_stitched_rows:
+                break
     print(f"[sft_v2] Task 2 (sentence_interleaved): {n_sent} rows ({time.time()-t0:.1f}s)", flush=True)
 
     # --- Task 3: Reverse Sign Reading (forces discriminative per-sign internal representations!) ---
@@ -420,18 +433,18 @@ def build_and_push_sft_v2(
     )
 
     api = HfApi(token=tok)
-    api.create_repo(repo_id=NEW_SFT_REPO, repo_type="dataset", private=True, exist_ok=True)
+    api.create_repo(repo_id=target_repo, repo_type="dataset", private=True, exist_ok=True)
     api.upload_folder(
         folder_path=str(out_dir),
-        repo_id=NEW_SFT_REPO,
+        repo_id=target_repo,
         repo_type="dataset",
-        commit_message=f"Upload Sign-Interleaved SFT v2 ({len(rows)} rows, {tokenizer_tag})",
+        commit_message=f"Upload ASL SFT ({mode}, {len(rows)} rows, h2s={n_h2s}, stitched={n_sent}, {tokenizer_tag})",
     )
-    print("[sft_v2] SUMMARY:", json.dumps(summary, indent=2), flush=True)
+    print(f"[sft:{mode}] SUMMARY ({target_repo}):", json.dumps(summary, indent=2), flush=True)
     return summary
 
 
 @app.local_entrypoint()
-def main(tokenizer_tag: str = "fsq_v6_full") -> None:
-    res = build_and_push_sft_v2.remote(tokenizer_tag=tokenizer_tag)
+def main(tokenizer_tag: str = "fsq_v6_full", mode: str = "v2") -> None:
+    res = build_and_push_sft_v2.remote(tokenizer_tag=tokenizer_tag, mode=mode)
     print(json.dumps(res, indent=2), flush=True)

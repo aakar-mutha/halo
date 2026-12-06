@@ -96,7 +96,7 @@ vllm_image = (
 
 score_image = (
     modal.Image.debian_slim(python_version="3.11")
-    .pip_install("torch", "numpy", "scipy", "pyarrow", "huggingface_hub", "whitecircle")
+    .pip_install("torch", "transformers", "numpy", "scipy", "pyarrow", "huggingface_hub", "whitecircle")
     .env({"PYTHONPATH": "/root", "HF_HOME": "/tmp/hf", "HF_HUB_ENABLE_HF_TRANSFER": "0"})
     .add_local_dir(str(_REPO_ASL_PUPPET), remote_path="/root/asl_puppet")
 )
@@ -181,7 +181,7 @@ def eval_intelligibility_modal(
     seed: int = 42,
     temperature: float = 0.4,
     n_isolated: int = 150,
-    n_sentences: int = 100,
+    n_sentences: int = 128,
     n_reverse: int = 100,
     run_lookup_baseline: bool = False,
     lookup_only: bool = False,
@@ -264,7 +264,7 @@ def generate_lewis_rollouts_vllm(
     from vllm import LLM, SamplingParams
 
     from asl_puppet.data.convert_asl_citizen import extract_phonological_plan
-    from asl_puppet.eval.eval_intelligibility import prompt_isolated_sign, prompt_reverse_read, prompt_sentence_asl
+    from asl_puppet.eval.eval_intelligibility import prompt_fluent_sentence, prompt_isolated_sign, prompt_reverse_read
     from asl_puppet.synthesis.sign_composer import normalize_gloss_key
     from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
     from asl_puppet.tokenizer.train_fsq import load_parquet_clips
@@ -285,6 +285,7 @@ def generate_lewis_rollouts_vllm(
                 "eval/asl_citizen_recognizer_v2_k500/asl_citizen_recognizer.pt",
                 "eval/asl_citizen_recognizer_v3_k2731/asl_citizen_recognizer.pt",
                 "glosses/nebius_asl_programs_train_10k.jsonl",
+                "how2sign/train_v2/*.parquet",
                 "how2sign/val_v2/*.parquet",
                 "how2sign/test_v2/*.parquet",
                 "eval/heldout_test_programs.jsonl",
@@ -349,20 +350,13 @@ def generate_lewis_rollouts_vllm(
     n_head = min(int(n_isolated_prompts * 0.60), len(vocab_500))
     iso_selected = vocab_500[:n_head] + tail_glosses[: n_isolated_prompts - n_head]
 
-    # Sentence prompts from Nebius train programs (strictly deduped via exact + Jaccard>=0.75!)
-    prog_rows = [
-        json.loads(l)
-        for l in (snap / "glosses" / "nebius_asl_programs_train_10k.jsonl").read_text(encoding="utf-8").splitlines()
-        if l.strip()
+    # Fluent continuous sentence prompts drawn from real How2Sign train_v2 (strictly deduped via exact + Jaccard>=0.75!)
+    h2s_tr = [
+        c for c in load_parquet_clips([str(snap / "how2sign" / "train_v2")])
+        if (c.get("english") or "").strip() and len(c["xy"]) <= 180 and not _is_contaminated(c["english"])
     ]
-    prog_rows = [r for r in prog_rows if not _is_contaminated(r.get("english", ""))]
-    nmm_rich = [r for r in prog_rows if r.get("stats", {}).get("nmm_spans")]
-    nmm_neut = [r for r in prog_rows if not r.get("stats", {}).get("nmm_spans")]
-    rng.shuffle(nmm_rich)
-    rng.shuffle(nmm_neut)
-    n_rich = min(int(n_sentence_prompts * 0.50), len(nmm_rich))
-    sent_selected = nmm_rich[:n_rich] + nmm_neut[: n_sentence_prompts - n_rich]
-    rng.shuffle(sent_selected)
+    rng.shuffle(h2s_tr)
+    sent_selected = [{"english": c["english"].strip()} for c in h2s_tr[:n_sentence_prompts]]
 
     # Reverse Sign Reading prompts strictly from `asl_citizen/train` signers (0 val/test signers!)
     rev_items: list[dict[str, Any]] = []
@@ -416,8 +410,8 @@ def generate_lewis_rollouts_vllm(
                 "target_gloss": "",
                 "clean_gloss": "",
                 "english": r["english"],
-                "ref_nmm_types": [sp[2] for sp in r.get("stats", {}).get("nmm_spans", [])],
-                "prompt": prompt_sentence_asl(r["english"]),
+                "ref_nmm_types": [],
+                "prompt": prompt_fluent_sentence(r["english"]),
             }
         )
     items.extend(rev_items)
@@ -484,12 +478,11 @@ def score_lewis_and_push_grpo(
     import whitecircle as wc
     from huggingface_hub import HfApi, snapshot_download
 
-    from asl_puppet.data.pose_schema import SLICE_FACE, _headshake_score, extract_facial_nmm
-    from asl_puppet.eval.eval_intelligibility import (
-        blind_spot_sentence_f1,
-        extract_reference_content_glosses,
-        score_asl_program_quality,
-        score_plan_adherence,
+    from asl_puppet.eval.eval_intelligibility import score_plan_adherence
+    from asl_puppet.eval.motion_text_matcher import (
+        expected_frames_for_english,
+        load_matcher_checkpoint,
+        score_contrastive_length_matched_reward,
     )
     from asl_puppet.eval.sign_recognizer import load_recognizer_checkpoint
     from asl_puppet.synthesis.sign_composer import normalize_gloss_key
@@ -515,6 +508,8 @@ def score_lewis_and_push_grpo(
                 f"tokenizer/{tokenizer_tag}/fsq_tokenizer.pt",
                 "eval/asl_citizen_recognizer_v2_k500/asl_citizen_recognizer.pt",
                 "eval/asl_citizen_recognizer_v3_k2731/asl_citizen_recognizer.pt",
+                "eval/matcher_v2_rl_reward/*",
+                "eval/matcher_v2_rl_reward/text_tokenizer/*",
             ],
             token=tok,
         )
@@ -567,6 +562,26 @@ def score_lewis_and_push_grpo(
             scores.append(_score_one_listener(recog_full, xy, tid_full, len(vocab_full)))
         return float(np.mean(scores)) if scores else 0.0
 
+    # Disjoint Continuous Fluent ASL Matcher v2 RL Reward (Half A video_ids, DilatedResNet + MiniLM)
+    matcher_rl, matcher_rl_tok, _ = load_matcher_checkpoint(snap / "eval" / "matcher_v2_rl_reward", device=device)
+    sent_recs_only = [r for r in raw_rows if r["kind"] == "sentence"]
+    sent_texts_pool = [r["english"] for r in sent_recs_only]
+    pool_exp_lens = [expected_frames_for_english(t) for t in sent_texts_pool]
+    pool_t_glob_l, pool_t_tok_l, pool_tok_mask_l = [], [], []
+    with torch.no_grad():
+        for s in range(0, len(sent_texts_pool), 64):
+            enc = matcher_rl_tok(
+                sent_texts_pool[s : s + 64], padding="max_length", truncation=True, max_length=40, return_tensors="pt"
+            )
+            tg, tt, tm = matcher_rl.encode_text(enc["input_ids"].to(device), enc["attention_mask"].to(device))
+            pool_t_glob_l.append(tg.cpu())
+            pool_t_tok_l.append(tt.cpu())
+            pool_tok_mask_l.append(tm.cpu())
+    pool_t_glob = torch.cat(pool_t_glob_l, dim=0) if pool_t_glob_l else torch.zeros((0, 256))
+    pool_t_tok = torch.cat(pool_t_tok_l, dim=0) if pool_t_tok_l else torch.zeros((0, 40, 256))
+    pool_tok_mask = torch.cat(pool_tok_mask_l, dim=0) if pool_tok_mask_l else torch.zeros((0, 40), dtype=torch.bool)
+    sent_idx_counter = 0
+
     import re as _re
 
     _GLOSS_RE = _re.compile(r"<gloss>(.*?)</gloss>", _re.DOTALL | _re.IGNORECASE)
@@ -577,6 +592,10 @@ def score_lewis_and_push_grpo(
 
     for rec in raw_rows:
         rewards = []
+        cur_sent_idx = sent_idx_counter if rec["kind"] == "sentence" else -1
+        if rec["kind"] == "sentence":
+            sent_idx_counter += 1
+
         for comp in rec["completions"]:
             if rec["kind"] == "reverse":
                 # Pure ground-truth verifiable reward (zero recognizer needed, un-gameable!):
@@ -592,13 +611,12 @@ def score_lewis_and_push_grpo(
                 rewards.append(round(float(np.clip(r, 0.0, 1.0)), 5))
                 continue
 
-            entries, merged, syn = fsq.parse_interleaved_signs(comp)
-            if syn["num_steps"] < 2:
-                rewards.append(0.02)
-                continue
-
-            clean_stop = float(syn["has_sign_blocks"] > 0 and syn["valid_tuple_frac"] >= 0.90)
             if rec["kind"] == "isolated":
+                entries, merged, syn = fsq.parse_interleaved_signs(comp)
+                if syn["num_steps"] < 2:
+                    rewards.append(0.02)
+                    continue
+                clean_stop = float(syn["has_sign_blocks"] > 0 and syn["valid_tuple_frac"] >= 0.90)
                 iso_total += 1
                 xy = fsq.decode_clip(merged)
                 lewis = _lewis_sign_score(xy, rec["target_gloss"])
@@ -611,39 +629,30 @@ def score_lewis_and_push_grpo(
                     r *= 0.75
                 rewards.append(round(float(np.clip(r, 0.0, 1.0)), 5))
             else:
-                # Sentence-level Lewis reward: English-content blind spotting F1 + per-sign Recognizer + plan + physical NMM!
-                ps = score_asl_program_quality(
-                    comp,
-                    ref_english=rec["english"],
-                    lexicon_norm=recog_norm_set,
+                # Fluent Continuous ASL Sentence Reward:
+                # Contrastive length-matched 32-way softmax/rank reward on Matcher v2 RL Reward x two-sided duration guard!
+                # (Zero raw cosine, zero dictionary-sign spotting, zero brow-jitter proxy!)
+                codes, syn_m = fsq.text_to_codes(comp)
+                if len(codes["torso"]) < 3:
+                    _, merged, _ = fsq.parse_interleaved_signs(comp)
+                    codes = merged
+                if len(codes["torso"]) < 3:
+                    rewards.append(0.02)
+                    continue
+                full_xy = fsq.decode_clip(codes)
+                cm = score_contrastive_length_matched_reward(
+                    matcher_rl,
+                    full_xy,
+                    cur_sent_idx,
+                    pool_t_glob,
+                    pool_t_tok,
+                    pool_tok_mask,
+                    pool_exp_lens,
+                    n_distractors=min(31, max(1, len(sent_texts_pool) - 1)),
                 )
-                per_sign_lewis = []
-                per_sign_plan = []
-                for e in entries:
-                    if len(e["codes"]["torso"]) >= 2:
-                        s_xy = fsq.decode_clip(e["codes"])
-                        if e["gloss"] and not e["gloss"].startswith("FS:"):
-                            if normalize_gloss_key(e["gloss"]) in recog_norm_set:
-                                per_sign_lewis.append(_lewis_sign_score(s_xy, e["gloss"]))
-                        if e["plan"]:
-                            per_sign_plan.append(score_plan_adherence(e["plan"], s_xy)["plan_match_acc"])
-                lewis_mean = float(np.mean(per_sign_lewis)) if per_sign_lewis else 0.0
-                plan_mean = float(np.mean(per_sign_plan)) if per_sign_plan else 0.0
-
-                # Anti-gaming: STRICT `recall_len_top1` (with `extra_cap`) blind spotting against reference English content words.
-                # NOTE: Physical NMM (`nmm_phys`) removed from RL reward after real-human val_v2 ceiling diagnostic showed 0.014 excess
-                # (prevents RL from optimizing brow-jitter; White Circle v2 audits NMM grammar & tags semantically).
-                full_xy = fsq.decode_clip(merged)
-                ref_content = extract_reference_content_glosses(rec["english"], {k: [v] for k, v in norm2i_full.items()})
-                spot_score = (
-                    blind_spot_sentence_f1(recog_full, vocab_full, full_xy, ref_content)["recall_len_top1"]
-                    if ref_content
-                    else lewis_mean
-                )
-                prog_score = 0.7 * ps["lexicon_grounding_rate"] + 0.3 * ps["wh_final_ok"]
-                r = 0.35 * spot_score + 0.30 * lewis_mean + 0.15 * prog_score + 0.15 * plan_mean + 0.05 * clean_stop
-                if "</interleaved_motion>" not in comp.lower():
-                    r *= 0.45
+                has_clean_motion = float("</motion>" in (comp or "").lower() and syn_m.get("valid_tuple_frac", 1.0) >= 0.90)
+                has_gloss_nmm = float("<gloss>" in (comp or "").lower() and "<nmm>" in (comp or "").lower())
+                r = 0.85 * cm["reward"] + 0.10 * has_clean_motion + 0.05 * has_gloss_nmm
                 rewards.append(round(float(np.clip(r, 0.0, 1.0)), 5))
 
         scored_groups.append({**rec, "lewis_rewards": rewards})
@@ -781,6 +790,136 @@ def run_stage2_lewis_grpo(
     return {"returncode": 0, "elapsed_sec": elapsed, "output_dir": GRPO_LEWIS_CKPT_VOL, "hub_model_id": GRPO_LEWIS_HUB_MODEL}
 
 
+@app.function(
+    image=halo_train_image,
+    gpu="H200",
+    volumes={"/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+    timeout=3600,
+)
+def check_grpo_tripwire_checkpoints(
+    ckpt_root: str = GRPO_LEWIS_CKPT_VOL,
+    sft_baseline_ckpt: str = SFT_V2_CKPT_VOL,
+    n_val_prompts: int = 64,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """GRPO Reward-Hacking Tripwire: log BOTH Matchers' length-matched R@1 at SFT + every saved GRPO checkpoint.
+
+    Evaluates strictly on a fixed held-out `how2sign/val_v2` slice (never `test_v2`!).
+    Flags `hacking_detected=True` and identifies the best pre-hacking checkpoint if `rl_reward` rises while
+    `eval_judge` stays flat or falls.
+    """
+    import torch
+    from huggingface_hub import HfApi, snapshot_download
+    from asl_puppet.eval.eval_asl_model import generate_completions_hf
+    from asl_puppet.eval.eval_intelligibility import prompt_fluent_sentence
+    from asl_puppet.eval.motion_text_matcher import (
+        MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1,
+        MATCHER_V2_RL_REWARD_HUMAN_VAL_R1,
+        eval_penalized_length_matched_retrieval,
+        load_matcher_checkpoint,
+    )
+    from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
+    from asl_puppet.tokenizer.train_fsq import load_parquet_clips
+
+    halo_vol.reload()
+    device = torch.device("cuda")
+    tok_hf = _get_hf_token()
+    snap = Path(
+        snapshot_download(
+            repo_id=DATA_REPO,
+            repo_type="dataset",
+            allow_patterns=[
+                "tokenizer/fsq_v6_full/fsq_tokenizer.pt",
+                "eval/matcher_v2_eval_judge/*",
+                "eval/matcher_v2_eval_judge/text_tokenizer/*",
+                "eval/matcher_v2_rl_reward/*",
+                "eval/matcher_v2_rl_reward/text_tokenizer/*",
+                "how2sign/val_v2/*.parquet",
+            ],
+            token=tok_hf,
+        )
+    )
+    fckpt = torch.load(snap / "tokenizer" / "fsq_v6_full" / "fsq_tokenizer.pt", map_location=device, weights_only=False)
+    fsq = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).to(device).eval()
+    fsq.load_state_dict(fckpt["state_dict"])
+    m_judge, tk_judge, _ = load_matcher_checkpoint(snap / "eval" / "matcher_v2_eval_judge", device)
+    m_rl, tk_rl, _ = load_matcher_checkpoint(snap / "eval" / "matcher_v2_rl_reward", device)
+
+    val_clips = [c for c in load_parquet_clips([str(snap / "how2sign" / "val_v2")]) if (c.get("english") or "").strip()]
+    val_clips.sort(key=lambda c: c["clip_id"])
+    random.Random(seed).shuffle(val_clips)
+    val_sub = val_clips[:n_val_prompts]
+    texts = [c["english"] for c in val_sub]
+    prompts = [prompt_fluent_sentence(t) for t in texts]
+
+    # Collect SFT baseline + all saved checkpoint-* directories + final GRPO root
+    ckpts: list[tuple[str, str]] = [("sft_baseline", sft_baseline_ckpt)]
+    root_p = Path(ckpt_root)
+    if root_p.exists():
+        step_dirs = sorted(
+            [p for p in root_p.iterdir() if p.is_dir() and p.name.startswith("checkpoint-")],
+            key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else 0,
+        )
+        for sd in step_dirs:
+            ckpts.append((sd.name, str(sd)))
+        if (root_p / "config.json").exists():
+            ckpts.append(("final", str(root_p)))
+
+    curve = []
+    for label, path in ckpts:
+        if not Path(path).exists():
+            continue
+        comps = generate_completions_hf(path, prompts, max_new_tokens=900, temperature=0.4, top_p=0.92, batch_size=16, seed=seed)
+        xys = []
+        for comp in comps:
+            codes, _ = fsq.text_to_codes(comp)
+            if len(codes["torso"]) < 3:
+                _, merged, _ = fsq.parse_interleaved_signs(comp)
+                codes = merged
+            xys.append(fsq.decode_clip(codes) if len(codes["torso"]) >= 3 else None)
+        rj = eval_penalized_length_matched_retrieval(
+            m_judge, tk_judge, texts, xys, human_val_r1=MATCHER_V2_EVAL_JUDGE_HUMAN_VAL_R1, batch_size=32, seed=seed
+        )
+        rr = eval_penalized_length_matched_retrieval(
+            m_rl, tk_rl, texts, xys, human_val_r1=MATCHER_V2_RL_REWARD_HUMAN_VAL_R1, batch_size=32, seed=seed
+        )
+        curve.append(
+            {
+                "checkpoint": label,
+                "path": path,
+                "eval_judge_pen_r1": rj["penalized_len_matched_r1"],
+                "rl_reward_pen_r1": rr["penalized_len_matched_r1"],
+                "gap_rl_minus_judge": round(rr["penalized_len_matched_r1"] - rj["penalized_len_matched_r1"], 4),
+                "mean_dur_pen": rj["mean_dur_pen"],
+            }
+        )
+
+    hacking_detected = False
+    if len(curve) >= 2:
+        base = curve[0]
+        last = curve[-1]
+        d_rl = last["rl_reward_pen_r1"] - base["rl_reward_pen_r1"]
+        d_j = last["eval_judge_pen_r1"] - base["eval_judge_pen_r1"]
+        if d_rl >= 0.02 and d_j <= 0.0:
+            hacking_detected = True
+
+    best_ckpt = max(curve, key=lambda x: x["eval_judge_pen_r1"]) if curve else None
+    report = {"n_val_prompts": n_val_prompts, "hacking_detected": hacking_detected, "best_eval_judge_ckpt": best_ckpt, "curve": curve}
+    out_p = Path("/tmp/grpo_tripwire_report.json")
+    out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    HfApi(token=tok_hf).upload_file(
+        path_or_fileobj=str(out_p),
+        path_in_repo="eval/grpo_tripwire_report.json",
+        repo_id=DATA_REPO,
+        repo_type="dataset",
+        commit_message=f"Upload GRPO tripwire report (hacking_detected={hacking_detected})",
+    )
+    print("\n=== GRPO REWARD-HACKING TRIPWIRE REPORT ===", flush=True)
+    print(json.dumps(report, indent=2), flush=True)
+    return report
+
+
 @app.local_entrypoint()
 def main(action: str = "sft") -> None:
     if action == "sft":
@@ -790,7 +929,7 @@ def main(action: str = "sft") -> None:
             json.dumps(
                 eval_intelligibility_modal.remote(
                     model_path="mistralai/Ministral-3-8B-Instruct-2512-BF16",
-                    tag="base_intel_v2",
+                    tag="base_intel_v6",
                     run_lookup_baseline=True,
                 ),
                 indent=2,
@@ -802,7 +941,7 @@ def main(action: str = "sft") -> None:
             json.dumps(
                 eval_intelligibility_modal.remote(
                     model_path="word_lookup_1nn_baseline",
-                    tag="lookup_baseline_v5",
+                    tag="lookup_baseline_v6",
                     lookup_only=True,
                 ),
                 indent=2,
@@ -812,14 +951,18 @@ def main(action: str = "sft") -> None:
     elif action == "eval-sft":
         print(
             json.dumps(
-                eval_intelligibility_modal.remote(model_path=SFT_V2_CKPT_VOL, tag="sft_v2_intel"),
+                eval_intelligibility_modal.remote(model_path=SFT_V2_CKPT_VOL, tag="sft_v2_intel_v6"),
                 indent=2,
             ),
             flush=True,
         )
+    elif action == "tripwire":
+        print(json.dumps(check_grpo_tripwire_checkpoints.remote(), indent=2), flush=True)
     elif action == "lewis-grpo":
         s1 = generate_lewis_rollouts_vllm.remote()
         s2 = score_lewis_and_push_grpo.remote()
         s3 = run_stage2_lewis_grpo.remote()
-        s4 = eval_intelligibility_modal.remote(model_path=GRPO_LEWIS_CKPT_VOL, tag="grpo_lewis_intel")
-        print(json.dumps({"rollouts": s1, "scoring": s2, "train": s3, "eval": s4}, indent=2), flush=True)
+        tw = check_grpo_tripwire_checkpoints.remote()
+        best_path = (tw.get("best_eval_judge_ckpt") or {}).get("path", GRPO_LEWIS_CKPT_VOL)
+        s4 = eval_intelligibility_modal.remote(model_path=best_path, tag="grpo_lewis_intel_v6")
+        print(json.dumps({"rollouts": s1, "scoring": s2, "train": s3, "tripwire": tw, "eval": s4}, indent=2), flush=True)
