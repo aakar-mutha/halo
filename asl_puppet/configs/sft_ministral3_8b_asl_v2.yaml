@@ -1,0 +1,56 @@
+# Stage 1 v2 SFT — Ministral-3-8B Sign-Interleaved ASL Production + Reading (+ 20% General Replay)
+# Track: ft-mistral | Zero Halo core edits | Trains to real convergence (3.0 epochs, lr=2.5e-5)
+# Launch (1 node, 2-8 GPUs):
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True halo launch sft asl_puppet/configs/sft_ministral3_8b_asl_v2.yaml -n 4
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false               # Liger has no applier for Mistral3ForConditionalGeneration
+
+# --- Dataset (private HF dataset iamaakar/asl-puppet-sft-v2 while working; flip public before cutoff) ---
+dataset:
+- iamaakar/asl-puppet-sft-v2@train
+conversation_field: messages
+test_size: 0.015
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+num_train_epochs: 3.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 2.5e-05
+lr_scheduler_type: cosine
+warmup_steps: 0.04
+weight_decay: 0.01
+seed: 42
+
+# --- Sequence Length & Packing ---
+max_length: 4096
+packing: true
+
+# --- Output ---
+output_dir: /mnt/halo/checkpoints/sft-v2-ministral3-8b-asl-interleaved
+eval_strategy: steps
+eval_steps: 100
+save_steps: 200
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging & Monitoring ---
+logging_steps: 1
+logging_first_step: true
+enable_efficiency_metrics: true
+generate_eval_examples: false
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 4
+
+# --- PEFT ---
+use_peft: false
+
+# --- Tokens & Chat Template ---
+assistant_message_template: "[/INST]"

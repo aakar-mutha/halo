@@ -1,0 +1,673 @@
+"""Modal end-to-end Stage-1 v2 SFT + Stage-2 Lewis Signaling-Game Offline GRPO pipeline (`am13480`).
+
+Replaces DTW-to-single-reference (which mathematically collapsed to chest-height waving with R@1 = 1/30)
+with a **Lewis Signaling Game**:
+  - Speaker: `Ministral-3-8B` emitting Sign-Interleaved `<asl_program>` + `<sign gloss="..." plan="..."> [motion] </sign>`
+  - Listener: Independent frozen ASL-Citizen Sign Recognizer trained ONLY on real human poses
+  - Reward: `P_listener(true_gloss | decoded_motion)` + rank bonus + phonological plan adherence +
+    contrastive centered wrist margin (unmatched - matched) + physical NMM amplitude + clean stop +
+    live White Circle 5-policy ASL Quality verdicts!
+
+Functions:
+  1. `run_stage1_v2_sft` (4x H200 or 2x H200, untouched Halo 1.3.0 SFT) -> `iamaakar/ministral3-8b-asl-sft-v2`
+  2. `eval_intelligibility_modal` (1x H200, runs `eval_intelligibility.py` on Base / SFT-v2 / Lewis-GRPO)
+  3. `generate_lewis_rollouts_vllm` (1x H200, vLLM K=8 rollouts across isolated + sentence prompts)
+  4. `score_lewis_and_push_grpo` (1x L4, independent Recognizer + Plan + Contrastive + NMM + White Circle)
+  5. `run_stage2_lewis_grpo` (2x H200, untouched Halo 1.3.0 Offline GRPO) -> `iamaakar/ministral3-8b-asl-lewis-grpo`
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import time
+import uuid
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import modal
+
+APP_NAME = "asl-puppet-lewis-v2"
+DATA_REPO = "iamaakar/asl"
+SFT_V2_DATA_REPO = "iamaakar/asl-puppet-sft-v2"
+GRPO_LEWIS_DATA_REPO = "iamaakar/asl-puppet-grpo-lewis"
+SFT_V2_CKPT_VOL = "/mnt/halo/checkpoints/sft-v2-ministral3-8b-asl-interleaved"
+GRPO_LEWIS_CKPT_VOL = "/mnt/halo/checkpoints/grpo-lewis-ministral3-8b-asl"
+SFT_V2_HUB_MODEL = "iamaakar/ministral3-8b-asl-sft-v2"
+GRPO_LEWIS_HUB_MODEL = "iamaakar/ministral3-8b-asl-lewis-grpo"
+
+app = modal.App(APP_NAME)
+halo_vol = modal.Volume.from_name("halo-runs", create_if_missing=True, version=2)
+data_vol = modal.Volume.from_name("asl-puppet-data", create_if_missing=True)
+hf_secret = modal.Secret.from_name("huggingface-secret")
+wc_secret = modal.Secret.from_name("whitecircle-secret")
+
+_REPO_ASL_PUPPET = Path(__file__).resolve().parents[1]
+_SFT_V2_CFG = _REPO_ASL_PUPPET / "configs" / "sft_ministral3_8b_asl_v2.yaml"
+_GRPO_LEWIS_CFG = _REPO_ASL_PUPPET / "configs" / "offline_grpo_ministral3_8b_lewis.yaml"
+
+# Reuse cached Halo 1.3.0 Hopper image layer from existing Modal builds
+halo_train_image = (
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
+    .entrypoint([])
+    .run_commands("pip install --upgrade 'typing_extensions>=4.14' 'aiohttp>=3.12' 'whitehalo==1.3.0'")
+    .env(
+        {
+            "PYTHONPATH": "/root:/workspace",
+            "HALO_IN_CONTAINER": "1",
+            "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+            "HF_HOME": "/tmp/hf",
+            "HF_DATASETS_CACHE": "/tmp/hf/datasets",
+            "TMPDIR": "/tmp",
+            "HF_HUB_ENABLE_HF_TRANSFER": "0",
+            "HALO_DATA_ROOT": "/mnt/halo",
+        }
+    )
+    .add_local_dir(str(_REPO_ASL_PUPPET), remote_path="/root/asl_puppet")
+    .add_local_file(str(_SFT_V2_CFG), remote_path="/root/sft_ministral3_8b_asl_v2.yaml")
+    .add_local_file(str(_GRPO_LEWIS_CFG), remote_path="/root/offline_grpo_ministral3_8b_lewis.yaml")
+)
+
+vllm_image = (
+    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:vllm-0.32.0-1.3.0")
+    .entrypoint([])
+    .run_commands(
+        "ln -sf $(which python3) /usr/local/bin/python",
+        "pip install --no-cache-dir pyarrow huggingface_hub",
+    )
+    .env(
+        {
+            "PYTHONPATH": "/root:/workspace",
+            "HF_HOME": "/tmp/hf",
+            "HF_DATASETS_CACHE": "/tmp/hf/datasets",
+            "TMPDIR": "/tmp",
+            "HF_HUB_ENABLE_HF_TRANSFER": "0",
+            "VLLM_USE_V2_MODEL_RUNNER": "0",
+        }
+    )
+    .add_local_dir(str(_REPO_ASL_PUPPET), remote_path="/root/asl_puppet")
+)
+
+score_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install("torch", "numpy", "scipy", "pyarrow", "huggingface_hub", "whitecircle")
+    .env({"PYTHONPATH": "/root", "HF_HOME": "/tmp/hf", "HF_HUB_ENABLE_HF_TRANSFER": "0"})
+    .add_local_dir(str(_REPO_ASL_PUPPET), remote_path="/root/asl_puppet")
+)
+
+
+def _get_hf_token() -> str:
+    tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if not tok:
+        raise RuntimeError("Missing HF_TOKEN in huggingface-secret.")
+    return tok
+
+
+@app.function(
+    image=halo_train_image,
+    gpu="H200:2",
+    volumes={"/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+    timeout=6 * 3600,
+)
+def run_stage1_v2_sft(
+    num_train_epochs: float = 3.0,
+    learning_rate: float = 2.5e-5,
+    push_to_hub: bool = True,
+) -> dict[str, Any]:
+    """Run untouched Halo 1.3.0 SFT on Sign-Interleaved `iamaakar/asl-puppet-sft-v2` (2x H200)."""
+    from huggingface_hub import HfApi
+
+    halo_vol.reload()
+    token = _get_hf_token()
+    if push_to_hub:
+        HfApi(token=token).create_repo(repo_id=SFT_V2_HUB_MODEL, repo_type="model", private=True, exist_ok=True)
+
+    cmd = [
+        "halo",
+        "launch",
+        "sft",
+        "/root/sft_ministral3_8b_asl_v2.yaml",
+        "-n",
+        "2",
+        "--",
+        f"--output_dir={SFT_V2_CKPT_VOL}",
+        f"--num_train_epochs={num_train_epochs}",
+        f"--learning_rate={learning_rate}",
+        "--report_to=none",
+    ]
+    if push_to_hub:
+        cmd.extend([f"--push_to_hub=true", f"--hub_model_id={SFT_V2_HUB_MODEL}", "--hub_private_repo=true"])
+
+    os.chdir("/workspace")
+    print(f"[sft_v2_train] Launching: {' '.join(cmd)}", flush=True)
+    t0 = time.time()
+    proc = subprocess.run(cmd, check=False)
+    halo_vol.commit()
+    elapsed = round(time.time() - t0, 1)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Halo Stage-1 v2 SFT failed with code {proc.returncode} after {elapsed}s")
+
+    if push_to_hub:
+        run_log = Path(SFT_V2_CKPT_VOL) / "log" / "run.log"
+        if run_log.exists():
+            HfApi(token=token).upload_file(
+                path_or_fileobj=str(run_log),
+                path_in_repo="halo_sft_v2_run.log",
+                repo_id=SFT_V2_HUB_MODEL,
+                repo_type="model",
+                commit_message="Upload Halo Stage-1 v2 SFT run.log",
+            )
+    return {"returncode": 0, "elapsed_sec": elapsed, "output_dir": SFT_V2_CKPT_VOL, "hub_model_id": SFT_V2_HUB_MODEL}
+
+
+@app.function(
+    image=halo_train_image,
+    gpu="H200",
+    volumes={"/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+    timeout=3600,
+)
+def eval_intelligibility_modal(
+    model_path: str,
+    tag: str,
+    tokenizer_repo_path: str = "tokenizer/fsq_v6_full/fsq_tokenizer.pt",
+    seed: int = 42,
+    temperature: float = 0.4,
+    n_isolated: int = 150,
+    n_sentences: int = 100,
+    n_reverse: int = 100,
+) -> dict[str, Any]:
+    """Run un-gameable Sign-Intelligibility eval inside stock Halo 1.3.0 image and upload results."""
+    from huggingface_hub import HfApi
+
+    halo_vol.reload()
+    out_dir = Path(f"/tmp/eval_intel_{tag}_s{seed}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "python",
+        "/root/asl_puppet/eval/eval_intelligibility.py",
+        "--model",
+        model_path,
+        "--hf-data-repo",
+        DATA_REPO,
+        "--tokenizer-repo-path",
+        tokenizer_repo_path,
+        "--backend",
+        "hf",
+        "--batch-size",
+        "16",
+        "--n-isolated",
+        str(n_isolated),
+        "--n-sentences",
+        str(n_sentences),
+        "--n-reverse",
+        str(n_reverse),
+        "--temperature",
+        str(temperature),
+        "--seed",
+        str(seed),
+        "--output-dir",
+        str(out_dir),
+    ]
+    subprocess.run(cmd, check=True)
+    summary = json.loads((out_dir / "intelligibility_summary.json").read_text(encoding="utf-8"))
+    HfApi(token=_get_hf_token()).upload_folder(
+        folder_path=str(out_dir),
+        path_in_repo=f"eval/{tag}_s{seed}",
+        repo_id=DATA_REPO,
+        repo_type="dataset",
+        commit_message=f"Upload Sign-Intelligibility eval ({tag}, seed={seed}, headline={summary['headline_sign_intelligibility']})",
+    )
+    return summary
+
+
+@app.function(
+    image=vllm_image,
+    gpu="H200",
+    cpu=8,
+    memory=32768,
+    timeout=3600,
+    volumes={"/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+)
+def generate_lewis_rollouts_vllm(
+    n_isolated_prompts: int = 400,
+    n_sentence_prompts: int = 350,
+    k_per_prompt: int = 8,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Generate K=8 rollouts per prompt via vLLM on 1x H200 for Lewis Signaling-Game Offline GRPO."""
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download, snapshot_download
+    from transformers import AutoTokenizer
+    from vllm import LLM, SamplingParams
+
+    from asl_puppet.eval.eval_intelligibility import prompt_isolated_sign, prompt_sentence_asl
+    from asl_puppet.synthesis.sign_composer import normalize_gloss_key
+
+    t0 = time.time()
+    rng = random.Random(seed)
+    tok_hf = _get_hf_token()
+    halo_vol.reload()
+
+    # Load Top-500 Recognizer vocab + Nebius train programs
+    snap = Path(
+        snapshot_download(
+            repo_id=DATA_REPO,
+            repo_type="dataset",
+            allow_patterns=[
+                "eval/asl_citizen_recognizer_k500/asl_citizen_recognizer.pt",
+                "glosses/nebius_asl_programs_train_10k.jsonl",
+            ],
+            token=tok_hf,
+        )
+    )
+    import torch
+
+    rckpt = torch.load(snap / "eval" / "asl_citizen_recognizer_k500" / "asl_citizen_recognizer.pt", map_location="cpu", weights_only=False)
+    vocab: list[str] = rckpt["vocab"]
+
+    # Build isolated prompts from Top-500 ASL-Citizen vocab (guaranteed recognizable by independent frozen Listener!)
+    iso_glosses = list(vocab)
+    rng.shuffle(iso_glosses)
+    iso_selected = iso_glosses[: min(n_isolated_prompts, len(iso_glosses))]
+
+    # Build sentence prompts from Nebius train programs (upsampling NMM-rich sentences!)
+    prog_rows = [json.loads(l) for l in (snap / "glosses" / "nebius_asl_programs_train_10k.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    nmm_rich = [r for r in prog_rows if r.get("stats", {}).get("nmm_spans")]
+    nmm_neut = [r for r in prog_rows if not r.get("stats", {}).get("nmm_spans")]
+    rng.shuffle(nmm_rich)
+    rng.shuffle(nmm_neut)
+    n_rich = min(int(n_sentence_prompts * 0.50), len(nmm_rich))
+    sent_selected = nmm_rich[:n_rich] + nmm_neut[: n_sentence_prompts - n_rich]
+    rng.shuffle(sent_selected)
+
+    items: list[dict[str, Any]] = []
+    for g in iso_selected:
+        clean_g = normalize_gloss_key(g)
+        items.append(
+            {
+                "kind": "isolated",
+                "target_gloss": g.upper(),
+                "clean_gloss": clean_g,
+                "english": clean_g.lower(),
+                "ref_nmm_types": [],
+                "prompt": prompt_isolated_sign(clean_g),
+            }
+        )
+    for r in sent_selected:
+        items.append(
+            {
+                "kind": "sentence",
+                "target_gloss": "",
+                "clean_gloss": "",
+                "english": r["english"],
+                "ref_nmm_types": [sp[2] for sp in r.get("stats", {}).get("nmm_spans", [])],
+                "prompt": prompt_sentence_asl(r["english"]),
+            }
+        )
+
+    # Stage checkpoint to local NVMe so safetensors mmap never stalls on FUSE
+    local_dir = Path("/tmp/sft_v2_model")
+    if local_dir.exists():
+        shutil.rmtree(local_dir)
+    local_dir.mkdir(parents=True, exist_ok=True)
+    for f in sorted(Path(SFT_V2_CKPT_VOL).iterdir()):
+        if f.is_file():
+            shutil.copy2(f, local_dir / f.name)
+
+    tokenizer = AutoTokenizer.from_pretrained(str(local_dir), trust_remote_code=True)
+    rendered = [tokenizer.apply_chat_template(it["prompt"], tokenize=False, add_generation_prompt=True) for it in items]
+
+    llm = LLM(
+        model=str(local_dir),
+        dtype="bfloat16",
+        max_model_len=4096,
+        gpu_memory_utilization=0.90,
+        enforce_eager=True,
+        limit_mm_per_prompt={"image": 0},
+        trust_remote_code=True,
+    )
+
+    sp_lo = SamplingParams(n=k_per_prompt // 2, temperature=0.65, top_p=0.92, max_tokens=950, seed=seed)
+    sp_hi = SamplingParams(n=k_per_prompt - k_per_prompt // 2, temperature=0.95, top_p=0.95, max_tokens=950, seed=seed + 999)
+
+    outs_a = llm.generate(rendered, sp_lo, use_tqdm=False)
+    outs_b = llm.generate(rendered, sp_hi, use_tqdm=False)
+
+    out_dir = Path("/mnt/halo/grpo_lewis")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "rollouts_lewis_raw.jsonl"
+    with out_path.open("w", encoding="utf-8") as fout:
+        for it, oa, ob in zip(items, outs_a, outs_b, strict=True):
+            comps = [o.text for o in oa.outputs] + [o.text for o in ob.outputs]
+            fout.write(json.dumps({**it, "completions": comps}) + "\n")
+    halo_vol.commit()
+    return {"num_prompts": len(items), "k": k_per_prompt, "elapsed_sec": round(time.time() - t0, 1), "path": str(out_path)}
+
+
+@app.function(
+    image=score_image,
+    gpu="L4",
+    cpu=8,
+    memory=32768,
+    timeout=7200,
+    volumes={"/mnt/halo": halo_vol, "/vol": data_vol},
+    secrets=[hf_secret, wc_secret],
+)
+def score_lewis_and_push_grpo(
+    tokenizer_tag: str = "fsq_v6_full",
+    wc_budget: int = 1000,
+    wc_weight: float = 0.20,
+    min_reward_spread: float = 0.08,
+) -> dict[str, Any]:
+    """Score K=8 rollouts with Lewis Signaling Game (frozen ASL-Citizen Recognizer) + Plan + NMM + White Circle."""
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import torch
+    import whitecircle as wc
+    from huggingface_hub import HfApi, snapshot_download
+
+    from asl_puppet.data.pose_schema import SLICE_FACE, _headshake_score, extract_facial_nmm
+    from asl_puppet.eval.eval_intelligibility import score_asl_program_quality, score_plan_adherence
+    from asl_puppet.eval.sign_recognizer import ASLCitizenSignRecognizer, spot_glosses_in_clip
+    from asl_puppet.synthesis.sign_composer import normalize_gloss_key
+    from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
+
+    t0 = time.time()
+    halo_vol.reload()
+    data_vol.reload()
+    tok = _get_hf_token()
+    device = torch.device("cuda")
+
+    raw_rows = [
+        json.loads(l)
+        for l in Path("/mnt/halo/grpo_lewis/rollouts_lewis_raw.jsonl").read_text(encoding="utf-8").splitlines()
+        if l.strip()
+    ]
+
+    snap = Path(
+        snapshot_download(
+            repo_id=DATA_REPO,
+            repo_type="dataset",
+            allow_patterns=[
+                f"tokenizer/{tokenizer_tag}/fsq_tokenizer.pt",
+                "eval/asl_citizen_recognizer_k500/asl_citizen_recognizer.pt",
+            ],
+            token=tok,
+        )
+    )
+    fckpt = torch.load(snap / "tokenizer" / tokenizer_tag / "fsq_tokenizer.pt", map_location=device, weights_only=False)
+    fsq = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).to(device).eval()
+    fsq.load_state_dict(fckpt["state_dict"])
+
+    rckpt = torch.load(snap / "eval" / "asl_citizen_recognizer_k500" / "asl_citizen_recognizer.pt", map_location=device, weights_only=False)
+    vocab: list[str] = rckpt["vocab"]
+    g2i = {g.upper(): i for i, g in enumerate(vocab)}
+    norm2i = {normalize_gloss_key(g): i for i, g in enumerate(vocab)}
+    recog_norm_set = set(norm2i.keys())
+
+    recognizer = ASLCitizenSignRecognizer(num_classes=len(vocab), hidden_dim=int(rckpt.get("hidden_dim", 384))).to(device).eval()
+    recognizer.load_state_dict(rckpt["state_dict"])
+
+    @torch.no_grad()
+    def _lewis_sign_score(xy: np.ndarray, gloss: str) -> float:
+        """Mutual-information Lewis signaling score in [0, 1] from frozen independent Recognizer."""
+        gu = gloss.upper().strip()
+        tid = g2i.get(gu, norm2i.get(normalize_gloss_key(gu)))
+        if tid is None or len(xy) < 3:
+            return 0.0
+        t_len = min(len(xy), 48)
+        arr = np.zeros((1, 48, 123, 2), dtype=np.float32)
+        msk = np.zeros((1, 48), dtype=np.bool_)
+        arr[0, :t_len] = xy[:t_len]
+        msk[0, :t_len] = True
+        logits = recognizer(torch.from_numpy(arr).to(device), torch.from_numpy(msk).to(device))[0]
+        probs = torch.softmax(logits, dim=-1)
+        logp = torch.log_softmax(logits, dim=-1)
+        p_t = float(probs[tid].item())
+        lp_norm = float(np.clip((logp[tid].item() + 10.0) / 10.0, 0.0, 1.0))
+        top10 = logits.topk(min(10, len(vocab))).indices.cpu().tolist()
+        rank_bonus = 1.0 if tid == top10[0] else (0.65 if tid in top10[:5] else (0.35 if tid in top10 else 0.0))
+        return float(0.45 * p_t + 0.35 * rank_bonus + 0.20 * lp_norm)
+
+    scored_groups: list[dict[str, Any]] = []
+    iso_hits_top1 = iso_total = 0
+
+    for rec in raw_rows:
+        rewards = []
+        for comp in rec["completions"]:
+            entries, merged, syn = fsq.parse_interleaved_signs(comp)
+            if syn["num_steps"] < 2:
+                rewards.append(0.02)
+                continue
+
+            clean_stop = float(syn["has_sign_blocks"] > 0 and syn["valid_tuple_frac"] >= 0.90)
+            if rec["kind"] == "isolated":
+                iso_total += 1
+                xy = fsq.decode_clip(merged)
+                lewis = _lewis_sign_score(xy, rec["target_gloss"])
+                if lewis >= 0.70:
+                    iso_hits_top1 += 1
+                plan_acc = score_plan_adherence(entries[0]["plan"] if entries else "", xy)["plan_match_acc"]
+                dur_ok = 1.0 if (6 <= len(xy) <= 45) else 0.4
+                r = 0.60 * lewis + 0.20 * plan_acc + 0.20 * (clean_stop * dur_ok)
+                if len(entries) != 1:
+                    r *= 0.75
+                rewards.append(round(float(np.clip(r, 0.0, 1.0)), 5))
+            else:
+                # Sentence-level Lewis reward: per-sign Recognizer + plan adherence + <asl_program> + physical NMM!
+                ps = score_asl_program_quality(
+                    comp,
+                    ref_english=rec["english"],
+                    ref_nmm_types=set(rec.get("ref_nmm_types", [])),
+                    lexicon_norm=recog_norm_set,
+                )
+                per_sign_lewis = []
+                per_sign_plan = []
+                for e in entries:
+                    if len(e["codes"]["torso"]) >= 2:
+                        s_xy = fsq.decode_clip(e["codes"])
+                        if e["gloss"] and not e["gloss"].startswith("FS:"):
+                            if normalize_gloss_key(e["gloss"]) in recog_norm_set:
+                                per_sign_lewis.append(_lewis_sign_score(s_xy, e["gloss"]))
+                        if e["plan"]:
+                            per_sign_plan.append(score_plan_adherence(e["plan"], s_xy)["plan_match_acc"])
+                lewis_mean = float(np.mean(per_sign_lewis)) if per_sign_lewis else 0.0
+                plan_mean = float(np.mean(per_sign_plan)) if per_sign_plan else 0.0
+
+                # Physical NMM verification on decoded full sentence
+                full_xy = fsq.decode_clip(merged)
+                nmm_sig = extract_facial_nmm(full_xy[:, SLICE_FACE])
+                ref_nmms = set(rec.get("ref_nmm_types", []))
+                nmm_phys = 1.0
+                if ref_nmms:
+                    checks = []
+                    if any("neg" in t for t in ref_nmms):
+                        checks.append(min(1.0, _headshake_score(nmm_sig["head_yaw"]) / 0.18))
+                    if any("yn-q" in t or "topic" in t for t in ref_nmms):
+                        br = float(np.percentile(nmm_sig["brow_raise"], 95) - np.percentile(nmm_sig["brow_raise"], 10))
+                        checks.append(min(1.0, br / 0.08))
+                    if any("wh-q" in t for t in ref_nmms):
+                        bf = float(np.percentile(nmm_sig["brow_furrow"], 95) - np.percentile(nmm_sig["brow_furrow"], 10))
+                        checks.append(min(1.0, bf / 0.04))
+                    nmm_phys = float(np.mean(checks)) if checks else 1.0
+
+                prog_score = 0.4 * ps["lexicon_grounding_rate"] + 0.4 * ps["nmm_span_f1"] + 0.2 * ps["wh_final_ok"]
+                r = 0.40 * lewis_mean + 0.20 * prog_score + 0.15 * plan_mean + 0.15 * nmm_phys + 0.10 * clean_stop
+                if "</interleaved_motion>" not in comp.lower():
+                    r *= 0.45
+                rewards.append(round(float(np.clip(r, 0.0, 1.0)), 5))
+
+        scored_groups.append({**rec, "lewis_rewards": rewards})
+
+    # Optional live White Circle 5-policy scoring on sentence groups (partner track integration!)
+    wc_key = os.environ.get("WHITECIRCLE_API_KEY", "").strip()
+    wc_env = os.environ.get("WHITECIRCLE_ENVIRONMENT_ID", "").strip()
+    wc_calls = 0
+    if wc_key and wc_env and wc_budget > 0:
+        sent_groups = [g for g in scored_groups if g["kind"] == "sentence"]
+        sent_groups.sort(key=lambda g: max(g["lewis_rewards"]) - min(g["lewis_rewards"]), reverse=True)
+        max_g = min(len(sent_groups), wc_budget // 8)
+        with wc.WhiteCircle(api_key=wc_key, region="us") as client:
+            for gi, g in enumerate(sent_groups[:max_g]):
+                w_list: list[float | None] = []
+                for ci, comp in enumerate(g["completions"]):
+                    events = [wc.Event(type="message", role=m["role"], content=m["content"], event_id=f"e{j}") for j, m in enumerate(g["prompt"])]
+                    aid = f"e{len(events)}"
+                    events.append(wc.Event(type="message", role="assistant", content=comp or " ", event_id=aid))
+                    val = None
+                    try:
+                        res = client.events.check_many(
+                            environment_id=wc_env,
+                            external_session_id=f"lewis-g{gi:04d}-c{ci}-{uuid.uuid4().hex[:5]}",
+                            events=events,
+                        )
+                        ev = next((m for m in (res.messages or []) if m.event_id == aid), None)
+                        if ev and ev.policies:
+                            n_hit = sum(1 for v in ev.policies.values() if v.flagged)
+                            val = 1.0 - n_hit / max(len(ev.policies), 1)
+                            wc_calls += 1
+                    except Exception:
+                        pass
+                    w_list.append(val)
+                    time.sleep(0.28)
+                g["wc_rewards"] = w_list
+
+    grpo_rows: list[dict[str, Any]] = []
+    for g in scored_groups:
+        wc_l = g.get("wc_rewards") or [None] * len(g["completions"])
+        fin = [
+            round(float(np.clip((1.0 - wc_weight) * lr + wc_weight * wr if wr is not None else lr, 0.0, 1.0)), 5)
+            for lr, wr in zip(g["lewis_rewards"], wc_l, strict=True)
+        ]
+        if max(fin) - min(fin) < min_reward_spread:
+            continue
+        grpo_rows.append(
+            {
+                "prompt": g["prompt"],
+                "completions": [[{"role": "assistant", "content": c}] for c in g["completions"]],
+                "rewards": fin,
+            }
+        )
+
+    out_dir = Path("/tmp/asl_puppet_grpo_lewis_repo")
+    (out_dir / "data").mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(grpo_rows), out_dir / "data" / "train-00000-of-00001.parquet", compression="zstd")
+
+    best_r = [max(r["rewards"]) for r in grpo_rows]
+    worst_r = [min(r["rewards"]) for r in grpo_rows]
+    summary = {
+        "num_groups": len(grpo_rows),
+        "mean_best": round(float(np.mean(best_r)), 4) if best_r else 0.0,
+        "mean_worst": round(float(np.mean(worst_r)), 4) if worst_r else 0.0,
+        "wc_verdicts": wc_calls,
+        "iso_strong_hits": iso_hits_top1,
+        "iso_total_rollouts": iso_total,
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    (out_dir / "grpo_lewis_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (out_dir / "README.md").write_text(
+        "---\nconfigs:\n  - config_name: default\n    data_files:\n      - split: train\n        path: data/train-*.parquet\n---\n\n"
+        f"# ASL Puppet Lewis Signaling-Game GRPO Dataset ({len(grpo_rows)} groups)\n",
+        encoding="utf-8",
+    )
+
+    api = HfApi(token=tok)
+    api.create_repo(repo_id=GRPO_LEWIS_DATA_REPO, repo_type="dataset", private=True, exist_ok=True)
+    api.upload_folder(
+        folder_path=str(out_dir),
+        repo_id=GRPO_LEWIS_DATA_REPO,
+        repo_type="dataset",
+        commit_message=f"Upload Lewis Signaling-Game GRPO dataset ({len(grpo_rows)} groups, {wc_calls} WC verdicts)",
+    )
+    print("[score_lewis] SUMMARY:", json.dumps(summary, indent=2), flush=True)
+    return summary
+
+
+@app.function(
+    image=halo_train_image,
+    gpu="H200:2",
+    volumes={"/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+    timeout=4 * 3600,
+)
+def run_stage2_lewis_grpo(
+    num_train_epochs: float = 2.0,
+    learning_rate: float = 5.0e-6,
+    push_to_hub: bool = True,
+) -> dict[str, Any]:
+    """Run untouched Halo 1.3.0 Offline GRPO on Lewis Signaling-Game groups (2x H200)."""
+    from huggingface_hub import HfApi
+
+    halo_vol.reload()
+    token = _get_hf_token()
+    if push_to_hub:
+        HfApi(token=token).create_repo(repo_id=GRPO_LEWIS_HUB_MODEL, repo_type="model", private=True, exist_ok=True)
+
+    cmd = [
+        "halo",
+        "launch",
+        "grpo/offline",
+        "/root/offline_grpo_ministral3_8b_lewis.yaml",
+        "-n",
+        "2",
+        "--",
+        f"--model_name_or_path={SFT_V2_CKPT_VOL}",
+        f"--output_dir={GRPO_LEWIS_CKPT_VOL}",
+        f"--num_train_epochs={num_train_epochs}",
+        f"--learning_rate={learning_rate}",
+        "--report_to=none",
+    ]
+    if push_to_hub:
+        cmd.extend([f"--push_to_hub=true", f"--hub_model_id={GRPO_LEWIS_HUB_MODEL}", "--hub_private_repo=true"])
+
+    os.chdir("/workspace")
+    print(f"[lewis_grpo] Launching: {' '.join(cmd)}", flush=True)
+    t0 = time.time()
+    proc = subprocess.run(cmd, check=False)
+    halo_vol.commit()
+    elapsed = round(time.time() - t0, 1)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Halo Lewis Offline GRPO failed with code {proc.returncode} after {elapsed}s")
+
+    return {"returncode": 0, "elapsed_sec": elapsed, "output_dir": GRPO_LEWIS_CKPT_VOL, "hub_model_id": GRPO_LEWIS_HUB_MODEL}
+
+
+@app.local_entrypoint()
+def main(action: str = "sft") -> None:
+    if action == "sft":
+        print(json.dumps(run_stage1_v2_sft.remote(), indent=2), flush=True)
+    elif action == "eval-base":
+        print(
+            json.dumps(
+                eval_intelligibility_modal.remote(
+                    model_path="mistralai/Ministral-3-8B-Instruct-2512-BF16",
+                    tag="base_intel_v2",
+                ),
+                indent=2,
+            ),
+            flush=True,
+        )
+    elif action == "eval-sft":
+        print(
+            json.dumps(
+                eval_intelligibility_modal.remote(model_path=SFT_V2_CKPT_VOL, tag="sft_v2_intel"),
+                indent=2,
+            ),
+            flush=True,
+        )
+    elif action == "lewis-grpo":
+        s1 = generate_lewis_rollouts_vllm.remote()
+        s2 = score_lewis_and_push_grpo.remote()
+        s3 = run_stage2_lewis_grpo.remote()
+        s4 = eval_intelligibility_modal.remote(model_path=GRPO_LEWIS_CKPT_VOL, tag="grpo_lewis_intel")
+        print(json.dumps({"rollouts": s1, "scoring": s2, "train": s3, "eval": s4}, indent=2), flush=True)

@@ -74,6 +74,8 @@ _LETTER_TO_INT = {ch: i for i, ch in enumerate(_LETTERS)}
 _NUM_LETTERS = len(_LETTERS)  # 52
 
 _MOTION_TAG_RE = re.compile(r"<motion>(.*?)</motion>", re.DOTALL | re.IGNORECASE)
+_SIGN_BLOCK_RE = re.compile(r"<sign\s+([^>]*)>(.*?)</sign>", re.DOTALL | re.IGNORECASE)
+_SIGN_ATTR_RE = re.compile(r'([a-zA-Z_]+)\s*=\s*"([^"]*)"')
 _STEP_TOKEN_RE = re.compile(r"^([a-zA-Z])([0-9])([a-zA-Z])([0-9])([a-zA-Z])([0-9])([a-zA-Z])([0-9])([a-zA-Z])([0-9])([a-zA-Z])$")
 
 
@@ -89,12 +91,23 @@ class FSQConfig:
     lhand_levels: tuple[int, ...] = (8, 8, 8)     # 512 codes (<= 520 -> 2 Tekken tokens)
     rhand_levels: tuple[int, ...] = (8, 8, 8)     # 512 codes (<= 520 -> 2 Tekken tokens)
     face_levels: tuple[int, ...] = (8, 4, 4, 4)   # 512 codes in 4D (yaw, roll, mouth, brow; <= 520 -> 2 Tekken tokens)
+    # "base52" (legacy v5) or "axis_aligned" (v6: digit = d0 in 0..L0-1, letter = remaining axes <= 52 -> preserves topology!)
+    encoding_mode: str = "base52"
 
     def __post_init__(self) -> None:
+        if self.encoding_mode not in ("base52", "axis_aligned"):
+            raise ValueError(f"Unsupported encoding_mode: {self.encoding_mode}")
         if self.codebook_size("torso") > _NUM_LETTERS:
             raise ValueError(f"torso codebook size {self.codebook_size('torso')} exceeds {_NUM_LETTERS}")
         for part in ("larm", "rarm", "lhand", "rhand", "face"):
-            if self.codebook_size(part) > 10 * _NUM_LETTERS:
+            lv = self.levels_for(part)
+            if self.encoding_mode == "axis_aligned":
+                if lv[0] > 10:
+                    raise ValueError(f"{part} axis_aligned L0={lv[0]} exceeds 10 digits")
+                rest = int(math.prod(lv[1:])) if len(lv) > 1 else 1
+                if rest > _NUM_LETTERS:
+                    raise ValueError(f"{part} axis_aligned prod(levels[1:])={rest} exceeds {_NUM_LETTERS} letters")
+            elif self.codebook_size(part) > 10 * _NUM_LETTERS:
                 raise ValueError(f"{part} codebook size {self.codebook_size(part)} exceeds {10 * _NUM_LETTERS}")
 
     def levels_for(self, part: str) -> tuple[int, ...]:
@@ -113,6 +126,7 @@ class FSQConfig:
             "lhand_levels": list(self.lhand_levels),
             "rhand_levels": list(self.rhand_levels),
             "face_levels": list(self.face_levels),
+            "encoding_mode": self.encoding_mode,
         }
 
     @classmethod
@@ -126,14 +140,19 @@ class FSQConfig:
             lhand_levels=tuple(int(x) for x in d.get("lhand_levels", (8, 8, 8))),
             rhand_levels=tuple(int(x) for x in d.get("rhand_levels", (8, 8, 8))),
             face_levels=tuple(int(x) for x in d.get("face_levels", (8, 4, 4, 4))),
+            encoding_mode=str(d.get("encoding_mode", "base52")),
         )
 
 
-def _encode_dl(val: int) -> str:
+def _encode_dl(val: int, *, l0: int | None = None) -> str:
+    if l0 is not None:
+        return f"{val % l0}{_LETTERS[val // l0]}"
     return f"{val // _NUM_LETTERS}{_LETTERS[val % _NUM_LETTERS]}"
 
 
-def _decode_dl(digit_ch: str, letter_ch: str) -> int:
+def _decode_dl(digit_ch: str, letter_ch: str, *, l0: int | None = None) -> int:
+    if l0 is not None:
+        return int(digit_ch) + l0 * _LETTER_TO_INT[letter_ch]
     return int(digit_ch) * _NUM_LETTERS + _LETTER_TO_INT[letter_ch]
 
 
@@ -565,31 +584,42 @@ class FactoredASLTokenizer(nn.Module):
         xy = merge_canonical_parts(decoded)[0].cpu().numpy().astype(np.float32)
         return xy
 
+    def _part_l0(self, part: str) -> int | None:
+        if self.config.encoding_mode == "axis_aligned":
+            return self.config.levels_for(part)[0]
+        return None
+
+    def codes_to_step_tokens(self, codes: dict[str, np.ndarray]) -> list[str]:
+        """Serialize 6-part discrete codes into a list of 11-char Tekken-aligned ASCII step tokens."""
+        t_steps = len(codes["torso"])
+        l0_la = self._part_l0("larm")
+        l0_ra = self._part_l0("rarm")
+        l0_lh = self._part_l0("lhand")
+        l0_rh = self._part_l0("rhand")
+        l0_fc = self._part_l0("face")
+        return [
+            _LETTERS[int(codes["torso"][t])]
+            + _encode_dl(int(codes["larm"][t]), l0=l0_la)
+            + _encode_dl(int(codes["rarm"][t]), l0=l0_ra)
+            + _encode_dl(int(codes["lhand"][t]), l0=l0_lh)
+            + _encode_dl(int(codes["rhand"][t]), l0=l0_rh)
+            + _encode_dl(int(codes["face"][t]), l0=l0_fc)
+            for t in range(t_steps)
+        ]
+
     def codes_to_text(self, codes: dict[str, np.ndarray]) -> str:
         """Serialize 6-part discrete codes to compact Tekken-aligned ASCII (11 tokens/step = 55 tok/s @ 5Hz).
 
         Format: ``<motion> <T><LA><RA><LH><RH><F> ... </motion>``
-        where ``<T>`` is 1 letter (0..51) and each of ``<LA>,<RA>,<LH>,<RH>,<F>`` is ``<digit><letter>`` (0..519).
         """
-        t_steps = len(codes["torso"])
-        chunks = [
-            _LETTERS[int(codes["torso"][t])]
-            + _encode_dl(int(codes["larm"][t]))
-            + _encode_dl(int(codes["rarm"][t]))
-            + _encode_dl(int(codes["lhand"][t]))
-            + _encode_dl(int(codes["rhand"][t]))
-            + _encode_dl(int(codes["face"][t]))
-            for t in range(t_steps)
-        ]
-        return "<motion> " + " ".join(chunks) + " </motion>"
+        return "<motion> " + " ".join(self.codes_to_step_tokens(codes)) + " </motion>"
 
-    def text_to_codes(self, text: str) -> tuple[dict[str, np.ndarray], dict[str, float]]:
-        """Parse compact Tekken-aligned motion string back to per-part code arrays + deterministic syntax stats."""
-        m = _MOTION_TAG_RE.search(text or "")
-        has_tags = m is not None
-        inner = m.group(1) if m else (text or "")
-        raw_segments = [seg.strip() for seg in inner.split() if seg.strip()]
-
+    def _parse_step_segments(self, raw_segments: list[str]) -> tuple[dict[str, np.ndarray], int, int]:
+        l0_la = self._part_l0("larm")
+        l0_ra = self._part_l0("rarm")
+        l0_lh = self._part_l0("lhand")
+        l0_rh = self._part_l0("rhand")
+        l0_fc = self._part_l0("face")
         parsed: dict[str, list[int]] = {name: [] for name in PART_NAMES}
         valid_tuples = 0
         in_range_tuples = 0
@@ -600,11 +630,11 @@ class FactoredASLTokenizer(nn.Module):
             valid_tuples += 1
             vals = [
                 _LETTER_TO_INT[tm.group(1)],
-                _decode_dl(tm.group(2), tm.group(3)),
-                _decode_dl(tm.group(4), tm.group(5)),
-                _decode_dl(tm.group(6), tm.group(7)),
-                _decode_dl(tm.group(8), tm.group(9)),
-                _decode_dl(tm.group(10), tm.group(11)),
+                _decode_dl(tm.group(2), tm.group(3), l0=l0_la),
+                _decode_dl(tm.group(4), tm.group(5), l0=l0_ra),
+                _decode_dl(tm.group(6), tm.group(7), l0=l0_lh),
+                _decode_dl(tm.group(8), tm.group(9), l0=l0_rh),
+                _decode_dl(tm.group(10), tm.group(11), l0=l0_fc),
             ]
             ok_range = all(0 <= vals[i] < self.config.codebook_size(PART_NAMES[i]) for i in range(len(PART_NAMES)))
             if ok_range:
@@ -612,8 +642,26 @@ class FactoredASLTokenizer(nn.Module):
             for i, name in enumerate(PART_NAMES):
                 cap = self.config.codebook_size(name) - 1
                 parsed[name].append(max(0, min(cap, vals[i])))
-
         codes = {name: np.asarray(parsed[name], dtype=np.int32) for name in PART_NAMES}
+        return codes, valid_tuples, in_range_tuples
+
+    def text_to_codes(self, text: str) -> tuple[dict[str, np.ndarray], dict[str, float]]:
+        """Parse compact Tekken-aligned motion string (or sign-interleaved blocks) back to per-part codes."""
+        m = _MOTION_TAG_RE.search(text or "")
+        has_tags = m is not None
+        if has_tags:
+            inner = m.group(1)
+        else:
+            # Also support sign-interleaved `<sign ...> tokens </sign>` blocks transparently
+            sign_blocks = _SIGN_BLOCK_RE.findall(text or "")
+            if sign_blocks:
+                has_tags = True
+                inner = " ".join(body for _, body in sign_blocks)
+            else:
+                inner = text or ""
+
+        raw_segments = [seg.strip() for seg in inner.split() if seg.strip()]
+        codes, valid_tuples, in_range_tuples = self._parse_step_segments(raw_segments)
         n_raw = max(len(raw_segments), 1)
         stats = {
             "has_tags": 1.0 if has_tags else 0.0,
@@ -622,6 +670,53 @@ class FactoredASLTokenizer(nn.Module):
             "in_range_frac": float(in_range_tuples / max(valid_tuples, 1)) if valid_tuples else 0.0,
         }
         return codes, stats
+
+    def parse_interleaved_signs(self, text: str) -> tuple[list[dict[str, Any]], dict[str, np.ndarray], dict[str, float]]:
+        """Parse Sign-Interleaved `<sign gloss="..." plan="..."> [tokens] </sign>` blocks with exact step spans."""
+        blocks = _SIGN_BLOCK_RE.findall(text or "")
+        all_parts: dict[str, list[np.ndarray]] = {name: [] for name in PART_NAMES}
+        sign_entries: list[dict[str, Any]] = []
+        cursor = 0
+        total_raw = 0
+        total_valid = 0
+        total_in_range = 0
+
+        for attr_str, body in blocks:
+            attrs = dict(_SIGN_ATTR_RE.findall(attr_str))
+            segs = [s.strip() for s in body.split() if s.strip()]
+            total_raw += len(segs)
+            codes, v_cnt, ir_cnt = self._parse_step_segments(segs)
+            total_valid += v_cnt
+            total_in_range += ir_cnt
+            start_s = cursor
+            cursor += v_cnt
+            if v_cnt > 0:
+                for name in PART_NAMES:
+                    all_parts[name].append(codes[name])
+            sign_entries.append(
+                {
+                    "gloss": (attrs.get("gloss") or "").strip().upper(),
+                    "plan": (attrs.get("plan") or "").strip(),
+                    "space": (attrs.get("space") or "neutral").strip().lower(),
+                    "nmm": (attrs.get("nmm") or "neutral").strip().lower(),
+                    "start_step": start_s,
+                    "end_step": cursor,
+                    "codes": codes,
+                }
+            )
+
+        merged = {
+            name: np.concatenate(all_parts[name], axis=0) if all_parts[name] else np.zeros((0,), dtype=np.int32)
+            for name in PART_NAMES
+        }
+        stats = {
+            "has_sign_blocks": 1.0 if bool(sign_entries) else 0.0,
+            "num_signs": float(len(sign_entries)),
+            "num_steps": float(total_valid),
+            "valid_tuple_frac": float(total_valid / max(total_raw, 1)) if total_raw else 0.0,
+            "in_range_frac": float(total_in_range / max(total_valid, 1)) if total_valid else 0.0,
+        }
+        return sign_entries, merged, stats
 
 
 def _pose_pair_metrics(real_clips: list[np.ndarray], recon_clips: list[np.ndarray]) -> dict[str, float]:
