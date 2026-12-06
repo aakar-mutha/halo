@@ -395,12 +395,15 @@ def eval_within_video_retrieval(
     embs: dict[str, torch.Tensor],
     video_ids: list[str],
     *,
+    clip_lengths: list[int] | None = None,
+    length_matched: bool = False,
     group_size: int = 8,
     seed: int = 42,
 ) -> dict[str, float]:
     """Within-video retrieval: ALL candidates come from the EXACT SAME `video_id` (same signer, framing & topic!).
 
-    Defeats signer/video-topic shortcuts completely. Fixed `group_size=8` (chance R@1 = 12.5%, R@3 = 37.5%).
+    When `length_matched=True` (and `clip_lengths` provided), sorts clips within each `video_id` by clip
+    duration before forming groups of `group_size=8`, defeating BOTH signer/topic AND duration shortcuts!
     """
     by_vid: dict[str, list[int]] = defaultdict(list)
     for i, vid in enumerate(video_ids):
@@ -410,13 +413,20 @@ def eval_within_video_retrieval(
     device = next(model.parameters()).device
     top1 = top3 = total = n_groups = 0
     mrr_sum = 0.0
+    len_spreads: list[float] = []
     for vid, idxs in sorted(by_vid.items()):
         if len(idxs) < group_size:
             continue
-        idxs_shuf = list(idxs)
-        rng.shuffle(idxs_shuf)
-        for s in range(0, len(idxs_shuf) - group_size + 1, group_size):
-            g = idxs_shuf[s : s + group_size]
+        ordered = list(idxs)
+        if length_matched and clip_lengths is not None:
+            ordered.sort(key=lambda idx: clip_lengths[idx])
+        else:
+            rng.shuffle(ordered)
+        for s in range(0, len(ordered) - group_size + 1, group_size):
+            g = ordered[s : s + group_size]
+            if clip_lengths is not None:
+                glens = [clip_lengths[k] for k in g]
+                len_spreads.append(float(max(glens) - min(glens)))
             sim = model.similarity_matrix(
                 embs["m_glob"][g].to(device),
                 embs["m_seg"][g].to(device),
@@ -435,10 +445,12 @@ def eval_within_video_retrieval(
             n_groups += 1
     return {
         "group_size": group_size,
+        "length_matched": length_matched,
         "chance_r1": round(1.0 / group_size, 4),
         "r1": round(top1 / max(total, 1), 4),
         "r3": round(top3 / max(total, 1), 4),
         "mrr": round(mrr_sum / max(total, 1), 4),
+        "mean_group_len_spread_frames": round(float(np.mean(len_spreads)), 1) if len_spreads else 0.0,
         "n_clips": total,
         "n_groups": n_groups,
     }

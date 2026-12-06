@@ -351,44 +351,57 @@ def train_and_verify_matcher(
     model.eval()
 
     # =========================================================================
-    # FULL 6-ROW ANTI-CHEAT & WITHIN-VIDEO SUITE ON COMPLETELY UNTOUCHED val_v2
+    # FULL ANTI-CHEAT & WITHIN-VIDEO SUITE ON COMPLETELY UNTOUCHED val_v2
+    # Every row is evaluated under BOTH length-matched (PRIMARY) and random batching!
     # =========================================================================
     val_texts = [c["english"] for c in h2s_val]
     val_xys = [c["xy"] for c in h2s_val]
+    val_lens = [len(x) for x in val_xys]
     val_vids = [_video_id_of(c) for c in h2s_val]
     rand_idx = list(range(len(h2s_val)))
     random.Random(42).shuffle(rand_idx)
-    len_idx = list(np.argsort([len(x) for x in val_xys]).astype(int))
+    len_idx = list(np.argsort(val_lens).astype(int))
 
-    # Row 1 & 2 & 6: Real val_v2 (random-32, length-matched-32, within-video K=8)
+    # Row 1: Real val_v2 (length-matched PRIMARY + random + within-video K=8 length-matched & random)
     val_embs = encode_corpus(model, tokenizer, val_texts, val_xys)
     row_real_rand32 = eval_batched_retrieval(model, val_embs, rand_idx, batch_size=32)
     row_real_len32 = eval_batched_retrieval(model, val_embs, len_idx, batch_size=32)
-    row_within_vid8 = eval_within_video_retrieval(model, val_embs, val_vids, group_size=8, seed=42)
+    row_within_vid8_rand = eval_within_video_retrieval(
+        model, val_embs, val_vids, clip_lengths=val_lens, length_matched=False, group_size=8, seed=42
+    )
+    row_within_vid8_len = eval_within_video_retrieval(
+        model, val_embs, val_vids, clip_lengths=val_lens, length_matched=True, group_size=8, seed=42
+    )
 
-    # Row 3: Real clip with a WRONG (shuffled) sentence
+    # Row 2: Real clip with a WRONG (shuffled) sentence
     shuf_texts = list(val_texts)
     random.Random(999).shuffle(shuf_texts)
     wrong_embs = encode_corpus(model, tokenizer, shuf_texts, val_xys)
-    row_wrong_sent32 = eval_batched_retrieval(model, wrong_embs, rand_idx, batch_size=32)
+    row_wrong_rand32 = eval_batched_retrieval(model, wrong_embs, rand_idx, batch_size=32)
+    row_wrong_len32 = eval_batched_retrieval(model, wrong_embs, len_idx, batch_size=32)
 
-    # Row 4: Constant pose with the EXACT SAME duration
+    # Row 3: Constant pose with the EXACT SAME duration
     mean_frame = np.mean([x.mean(axis=0) for x in val_xys[:200]], axis=0)
     const_xys = [np.repeat(mean_frame[None], len(x), axis=0).astype(np.float32) for x in val_xys]
     const_embs = encode_corpus(model, tokenizer, val_texts, const_xys)
-    row_const_dur32 = eval_batched_retrieval(model, const_embs, rand_idx, batch_size=32)
+    row_const_rand32 = eval_batched_retrieval(model, const_embs, rand_idx, batch_size=32)
+    row_const_len32 = eval_batched_retrieval(model, const_embs, len_idx, batch_size=32)
 
-    # Row 5: FSQ v6 round-trip of real val_v2 clips (first 512 random clips)
+    # Row 4: FSQ v6 round-trip of real val_v2 clips (512 clips, BOTH random & length-matched!)
     fckpt = torch.load(snap / "tokenizer" / "fsq_v6_full" / "fsq_tokenizer.pt", map_location=device, weights_only=False)
     fsq = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).to(device).eval()
     fsq.load_state_dict(fckpt["state_dict"])
     sub512 = rand_idx[:512]
+    sub512_lens = [val_lens[i] for i in sub512]
+    sub512_len_ord = list(np.argsort(sub512_lens).astype(int))
+    sub512_rand_ord = list(range(len(sub512)))
     rt_texts = [val_texts[i] for i in sub512]
     rt_xys = [fsq.decode_clip(fsq.encode_clip(val_xys[i])) for i in sub512]
     rt_embs = encode_corpus(model, tokenizer, rt_texts, rt_xys)
-    row_fsq_rt32 = eval_batched_retrieval(model, rt_embs, list(range(len(sub512))), batch_size=32)
+    row_fsq_rand32 = eval_batched_retrieval(model, rt_embs, sub512_rand_ord, batch_size=32)
+    row_fsq_len32 = eval_batched_retrieval(model, rt_embs, sub512_len_ord, batch_size=32)
 
-    # Row 6 (Lookup): Dictionary-lookup stitched signs (`SignComposerEngine` using `asl_citizen/train` prototypes)
+    # Row 5: Dictionary-lookup stitched signs (`SignComposerEngine` using `asl_citizen/train` prototypes, BOTH random & length-matched!)
     cit_tr = load_parquet_clips(["/vol/asl_citizen/train"])
     by_g: dict[str, list[np.ndarray]] = defaultdict(list)
     for c in cit_tr:
@@ -408,22 +421,21 @@ def train_and_verify_matcher(
             lk_texts.append(val_texts[i])
             lk_xys.append(composer.compose(dirs, [], rng=lk_rng, smooth_final=True)["xy"])
     lk_embs = encode_corpus(model, tokenizer, lk_texts, lk_xys)
-    row_lookup_stitched32 = eval_batched_retrieval(model, lk_embs, list(range(len(lk_texts))), batch_size=32)
+    lk_len_ord = list(np.argsort([len(x) for x in lk_xys]).astype(int))
+    row_lookup_rand32 = eval_batched_retrieval(model, lk_embs, list(range(len(lk_texts))), batch_size=32)
+    row_lookup_len32 = eval_batched_retrieval(model, lk_embs, lk_len_ord, batch_size=32)
 
-    # Row 7 & 8: Padding cheat rows — append 1x and 2x unrelated real val_v2 signing (from OTHER videos!)
-    # Use max_frames=360 so appended extra motion is NOT truncated away!
+    # Row 6 & 7: Padding cheat rows — append 1x and 2x unrelated real val_v2 signing (from OTHER videos!)
     pad_rng = random.Random(777)
     pad1_xys, pad2_xys = [], []
     for idx_i in sub512:
         base_xy = val_xys[idx_i]
         base_vid = val_vids[idx_i]
-        # Pick 2 clips from different video_ids
         others = []
         while len(others) < 2:
             j = pad_rng.randrange(len(val_xys))
             if val_vids[j] != base_vid:
                 others.append(val_xys[j])
-        # Match approximate 1x and 2x length of base_xy
         d1 = others[0][: max(10, len(base_xy))]
         d2 = others[1][: max(10, len(base_xy))]
         pad1_xys.append(np.concatenate([base_xy, d1], axis=0))
@@ -431,43 +443,46 @@ def train_and_verify_matcher(
     pad1_embs = encode_corpus(model, tokenizer, rt_texts, pad1_xys, max_frames=360)
     pad2_embs = encode_corpus(model, tokenizer, rt_texts, pad2_xys, max_frames=360)
     unpad_sub_embs = encode_corpus(model, tokenizer, rt_texts, [val_xys[i] for i in sub512], max_frames=360)
-    row_unpad_512 = eval_batched_retrieval(model, unpad_sub_embs, list(range(len(sub512))), batch_size=32)
-    row_pad1_512 = eval_batched_retrieval(model, pad1_embs, list(range(len(sub512))), batch_size=32)
-    row_pad2_512 = eval_batched_retrieval(model, pad2_embs, list(range(len(sub512))), batch_size=32)
+    row_unpad_rand = eval_batched_retrieval(model, unpad_sub_embs, sub512_rand_ord, batch_size=32)
+    row_unpad_len = eval_batched_retrieval(model, unpad_sub_embs, sub512_len_ord, batch_size=32)
+    row_pad1_rand = eval_batched_retrieval(model, pad1_embs, sub512_rand_ord, batch_size=32)
+    row_pad1_len = eval_batched_retrieval(model, pad1_embs, sub512_len_ord, batch_size=32)
+    row_pad2_rand = eval_batched_retrieval(model, pad2_embs, sub512_rand_ord, batch_size=32)
+    row_pad2_len = eval_batched_retrieval(model, pad2_embs, sub512_len_ord, batch_size=32)
 
-    # Committed Pass Bar (locked BEFORE seeing results — any failure blocks wiring into eval or GRPO!)
+    # Committed LENGTH-MATCHED Pass Bar (locked BEFORE seeing hardened results — stops any length leak!)
     se_margin = 0.015  # > 2 SE at N=1,713
     pass_checks = {
-        "real_ge_2x_chance": row_real_rand32["r1"] >= 0.0625,
-        "beats_wrong_sentence": (row_real_rand32["r1"] - row_wrong_sent32["r1"]) > se_margin,
-        "beats_constant_pose": (row_real_rand32["r1"] - row_const_dur32["r1"]) > se_margin,
-        "beats_dictionary_lookup": (row_real_rand32["r1"] - row_lookup_stitched32["r1"]) > se_margin,
-        "padding_1x_does_not_beat_unpadded": row_pad1_512["r1"] <= row_unpad_512["r1"] and row_pad1_512["mean_sim"] <= row_unpad_512["mean_sim"],
-        "padding_2x_does_not_beat_unpadded": row_pad2_512["r1"] <= row_unpad_512["r1"] and row_pad2_512["mean_sim"] <= row_unpad_512["mean_sim"],
-        "within_video_K8_above_chance": row_within_vid8["r1"] > (0.125 + 0.03),
-        "fsq_v6_keeps_most_margin": (row_fsq_rt32["r1"] - 0.0313) >= 0.50 * (row_real_rand32["r1"] - 0.0313),
+        "real_len_matched_ge_2x_chance": row_real_len32["r1"] >= 0.0625,
+        "len_matched_beats_wrong_sentence": (row_real_len32["r1"] - row_wrong_len32["r1"]) > se_margin,
+        "len_matched_beats_constant_pose": (row_real_len32["r1"] - row_const_len32["r1"]) > se_margin,
+        "len_matched_beats_dictionary_lookup": (row_real_len32["r1"] - row_lookup_len32["r1"]) > se_margin,
+        "len_matched_padding_1x_does_not_beat_unpadded": row_pad1_len["r1"] <= row_unpad_len["r1"] and row_pad1_len["mean_sim"] <= row_unpad_len["mean_sim"],
+        "len_matched_padding_2x_does_not_beat_unpadded": row_pad2_len["r1"] <= row_unpad_len["r1"] and row_pad2_len["mean_sim"] <= row_unpad_len["mean_sim"],
+        "within_video_K8_len_matched_above_chance": row_within_vid8_len["r1"] > (0.125 + 0.03),
+        "fsq_v6_len_matched_keeps_most_margin": (row_fsq_len32["r1"] - 0.0313) >= 0.50 * (row_real_len32["r1"] - 0.0313),
     }
 
     cheat_table = {
         "role": role,
         "motion_arch": motion_arch,
         "text_model_name": text_model_name,
-        "similarity_mode": "symmetric_two_way_colbert_v2",
+        "similarity_mode": "symmetric_two_way_colbert_fixed96",
+        "primary_eval_mode": "length_matched_32",
         "dedup": "exact_plus_jaccard_0.75",
         "internal_dev_best": best_dev_metrics,
         "pass_bar": {"all_passed": all(pass_checks.values()), "checks": pass_checks},
         "untouched_val_v2_cheat_suite": {
             "chance_32": {"r1": 0.0313, "r3": 0.0938, "r5": 0.1563},
-            "1_real_val_v2_random_32": row_real_rand32,
-            "2_real_val_v2_length_matched_32": row_real_len32,
-            "3_real_clip_wrong_sentence_32": row_wrong_sent32,
-            "4_constant_pose_same_duration_32": row_const_dur32,
-            "5_dictionary_lookup_stitched_32": row_lookup_stitched32,
-            "6_fsq_v6_roundtrip_real_val_32": row_fsq_rt32,
-            "7_within_video_same_signer_K8": row_within_vid8,
-            "8_unpadded_512_max360": row_unpad_512,
-            "9_padded_1x_unrelated_signing_512": row_pad1_512,
-            "10_padded_2x_unrelated_signing_512": row_pad2_512,
+            "1_real_val_v2": {"length_matched_32": row_real_len32, "random_32": row_real_rand32},
+            "2_real_clip_wrong_sentence": {"length_matched_32": row_wrong_len32, "random_32": row_wrong_rand32},
+            "3_constant_pose_same_duration": {"length_matched_32": row_const_len32, "random_32": row_const_rand32},
+            "4_dictionary_lookup_stitched": {"length_matched_32": row_lookup_len32, "random_32": row_lookup_rand32},
+            "5_fsq_v6_roundtrip_real_val": {"length_matched_32": row_fsq_len32, "random_32": row_fsq_rand32},
+            "6_unpadded_512_max360": {"length_matched_32": row_unpad_len, "random_32": row_unpad_rand},
+            "7_padded_1x_unrelated_signing": {"length_matched_32": row_pad1_len, "random_32": row_pad1_rand},
+            "8_padded_2x_unrelated_signing": {"length_matched_32": row_pad2_len, "random_32": row_pad2_rand},
+            "9_within_video_same_signer_K8": {"length_matched": row_within_vid8_len, "random": row_within_vid8_rand},
         },
         "elapsed_sec": round(time.time() - t0, 1),
     }
@@ -484,7 +499,7 @@ def train_and_verify_matcher(
             repo_type="dataset",
             commit_message=(
                 f"Upload Matcher v2 ({role}, {motion_arch}+{text_model_name}, "
-                f"val_r1={row_real_rand32['r1']}, wvid8={row_within_vid8['r1']})"
+                f"len_r1={row_real_len32['r1']}, rand_r1={row_real_rand32['r1']}, wvid8_len={row_within_vid8_len['r1']})"
             ),
         )
 
@@ -493,8 +508,188 @@ def train_and_verify_matcher(
     return cheat_table
 
 
+@app.function(
+    image=gpu_image,
+    gpu="L4",
+    cpu=4,
+    memory=16384,
+    timeout=900,
+    volumes={"/vol": vol},
+    secrets=[hf_secret],
+)
+def eval_saved_matcher_len_matched(role: str = "eval_judge") -> dict[str, Any]:
+    """Run the locked length-matched + random cheat suite on an already-uploaded Matcher v2 checkpoint (~25s)."""
+    import numpy as np
+    import torch
+    from huggingface_hub import HfApi, snapshot_download
+
+    from asl_puppet.eval.eval_intelligibility import extract_reference_content_glosses
+    from asl_puppet.eval.motion_text_matcher import (
+        encode_corpus,
+        eval_batched_retrieval,
+        eval_within_video_retrieval,
+        load_matcher_checkpoint,
+    )
+    from asl_puppet.synthesis.sign_composer import SignComposerEngine, SignDirective, normalize_gloss_key
+    from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
+    from asl_puppet.tokenizer.train_fsq import load_parquet_clips
+
+    device = torch.device("cuda")
+    vol.reload()
+    tok_hf = _get_hf_token()
+    repo_subdir = "eval/matcher_v2_eval_judge" if role == "eval_judge" else "eval/matcher_v2_rl_reward"
+    snap = Path(
+        snapshot_download(
+            repo_id=DATA_REPO,
+            repo_type="dataset",
+            allow_patterns=[
+                f"{repo_subdir}/*",
+                f"{repo_subdir}/text_tokenizer/*",
+                "how2sign/val_v2/*.parquet",
+                "tokenizer/fsq_v6_full/fsq_tokenizer.pt",
+                "fingerspelling/letter_prototypes.json",
+            ],
+            token=tok_hf,
+        )
+    )
+    model, tokenizer, ckpt = load_matcher_checkpoint(snap / repo_subdir, device)
+    h2s_val = [c for c in load_parquet_clips([str(snap / "how2sign" / "val_v2")]) if (c.get("english") or "").strip()]
+    val_texts = [c["english"] for c in h2s_val]
+    val_xys = [c["xy"] for c in h2s_val]
+    val_lens = [len(x) for x in val_xys]
+    val_vids = [_video_id_of(c) for c in h2s_val]
+    rand_idx = list(range(len(h2s_val)))
+    random.Random(42).shuffle(rand_idx)
+    len_idx = list(np.argsort(val_lens).astype(int))
+
+    val_embs = encode_corpus(model, tokenizer, val_texts, val_xys)
+    row_real_rand32 = eval_batched_retrieval(model, val_embs, rand_idx, batch_size=32)
+    row_real_len32 = eval_batched_retrieval(model, val_embs, len_idx, batch_size=32)
+    row_wvid_rand = eval_within_video_retrieval(model, val_embs, val_vids, clip_lengths=val_lens, length_matched=False, group_size=8, seed=42)
+    row_wvid_len = eval_within_video_retrieval(model, val_embs, val_vids, clip_lengths=val_lens, length_matched=True, group_size=8, seed=42)
+
+    shuf_texts = list(val_texts)
+    random.Random(999).shuffle(shuf_texts)
+    wrong_embs = encode_corpus(model, tokenizer, shuf_texts, val_xys)
+    row_wrong_rand32 = eval_batched_retrieval(model, wrong_embs, rand_idx, batch_size=32)
+    row_wrong_len32 = eval_batched_retrieval(model, wrong_embs, len_idx, batch_size=32)
+
+    mean_frame = np.mean([x.mean(axis=0) for x in val_xys[:200]], axis=0)
+    const_xys = [np.repeat(mean_frame[None], len(x), axis=0).astype(np.float32) for x in val_xys]
+    const_embs = encode_corpus(model, tokenizer, val_texts, const_xys)
+    row_const_rand32 = eval_batched_retrieval(model, const_embs, rand_idx, batch_size=32)
+    row_const_len32 = eval_batched_retrieval(model, const_embs, len_idx, batch_size=32)
+
+    fckpt = torch.load(snap / "tokenizer" / "fsq_v6_full" / "fsq_tokenizer.pt", map_location=device, weights_only=False)
+    fsq = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).to(device).eval()
+    fsq.load_state_dict(fckpt["state_dict"])
+    sub512 = rand_idx[:512]
+    sub512_len_ord = list(np.argsort([val_lens[i] for i in sub512]).astype(int))
+    sub512_rand_ord = list(range(len(sub512)))
+    rt_texts = [val_texts[i] for i in sub512]
+    rt_xys = [fsq.decode_clip(fsq.encode_clip(val_xys[i])) for i in sub512]
+    rt_embs = encode_corpus(model, tokenizer, rt_texts, rt_xys)
+    row_fsq_rand32 = eval_batched_retrieval(model, rt_embs, sub512_rand_ord, batch_size=32)
+    row_fsq_len32 = eval_batched_retrieval(model, rt_embs, sub512_len_ord, batch_size=32)
+
+    cit_tr = load_parquet_clips(["/vol/asl_citizen/train"])
+    by_g: dict[str, list[np.ndarray]] = defaultdict(list)
+    for c in cit_tr:
+        g = c.get("gloss", "").upper().strip()
+        if g and 9 <= len(c["xy"]) <= 54:
+            by_g[g].append(c["xy"])
+    sign_bank = {g: clips[:3] for g, clips in by_g.items()}
+    lex_map = {normalize_gloss_key(g): [g] for g in sign_bank}
+    fs_protos = json.loads((snap / "fingerspelling" / "letter_prototypes.json").read_text())["prototypes"]
+    composer = SignComposerEngine(sign_bank=sign_bank, letter_prototypes=fs_protos, fps=15.0)
+    lk_texts, lk_xys = [], []
+    lk_rng = np.random.default_rng(42)
+    for i in sub512:
+        refs = extract_reference_content_glosses(val_texts[i], lex_map)
+        if len(refs) >= 2:
+            dirs = [SignDirective(gloss=g, kind="LEX") for g in refs[:8]]
+            lk_texts.append(val_texts[i])
+            lk_xys.append(composer.compose(dirs, [], rng=lk_rng, smooth_final=True)["xy"])
+    lk_embs = encode_corpus(model, tokenizer, lk_texts, lk_xys)
+    lk_len_ord = list(np.argsort([len(x) for x in lk_xys]).astype(int))
+    row_lookup_rand32 = eval_batched_retrieval(model, lk_embs, list(range(len(lk_texts))), batch_size=32)
+    row_lookup_len32 = eval_batched_retrieval(model, lk_embs, lk_len_ord, batch_size=32)
+
+    pad_rng = random.Random(777)
+    pad1_xys, pad2_xys = [], []
+    for idx_i in sub512:
+        base_xy = val_xys[idx_i]
+        base_vid = val_vids[idx_i]
+        others = []
+        while len(others) < 2:
+            j = pad_rng.randrange(len(val_xys))
+            if val_vids[j] != base_vid:
+                others.append(val_xys[j])
+        d1 = others[0][: max(10, len(base_xy))]
+        d2 = others[1][: max(10, len(base_xy))]
+        pad1_xys.append(np.concatenate([base_xy, d1], axis=0))
+        pad2_xys.append(np.concatenate([base_xy, d1, d2], axis=0))
+    pad1_embs = encode_corpus(model, tokenizer, rt_texts, pad1_xys, max_frames=360)
+    pad2_embs = encode_corpus(model, tokenizer, rt_texts, pad2_xys, max_frames=360)
+    unpad_embs = encode_corpus(model, tokenizer, rt_texts, [val_xys[i] for i in sub512], max_frames=360)
+    row_unpad_rand = eval_batched_retrieval(model, unpad_embs, sub512_rand_ord, batch_size=32)
+    row_unpad_len = eval_batched_retrieval(model, unpad_embs, sub512_len_ord, batch_size=32)
+    row_pad1_rand = eval_batched_retrieval(model, pad1_embs, sub512_rand_ord, batch_size=32)
+    row_pad1_len = eval_batched_retrieval(model, pad1_embs, sub512_len_ord, batch_size=32)
+    row_pad2_rand = eval_batched_retrieval(model, pad2_embs, sub512_rand_ord, batch_size=32)
+    row_pad2_len = eval_batched_retrieval(model, pad2_embs, sub512_len_ord, batch_size=32)
+
+    se_margin = 0.015
+    pass_checks = {
+        "real_len_matched_ge_2x_chance": row_real_len32["r1"] >= 0.0625,
+        "len_matched_beats_wrong_sentence": (row_real_len32["r1"] - row_wrong_len32["r1"]) > se_margin,
+        "len_matched_beats_constant_pose": (row_real_len32["r1"] - row_const_len32["r1"]) > se_margin,
+        "len_matched_beats_dictionary_lookup": (row_real_len32["r1"] - row_lookup_len32["r1"]) > se_margin,
+        "len_matched_padding_1x_does_not_beat_unpadded": row_pad1_len["r1"] <= row_unpad_len["r1"] and row_pad1_len["mean_sim"] <= row_unpad_len["mean_sim"],
+        "len_matched_padding_2x_does_not_beat_unpadded": row_pad2_len["r1"] <= row_unpad_len["r1"] and row_pad2_len["mean_sim"] <= row_unpad_len["mean_sim"],
+        "within_video_K8_len_matched_above_chance": row_wvid_len["r1"] > (0.125 + 0.03),
+        "fsq_v6_len_matched_keeps_most_margin": (row_fsq_len32["r1"] - 0.0313) >= 0.50 * (row_real_len32["r1"] - 0.0313),
+    }
+    out = {
+        "role": role,
+        "primary_eval_mode": "length_matched_32",
+        "pass_bar": {"all_passed": all(pass_checks.values()), "checks": pass_checks},
+        "untouched_val_v2_cheat_suite": {
+            "1_real_val_v2": {"length_matched_32": row_real_len32, "random_32": row_real_rand32},
+            "2_real_clip_wrong_sentence": {"length_matched_32": row_wrong_len32, "random_32": row_wrong_rand32},
+            "3_constant_pose_same_duration": {"length_matched_32": row_const_len32, "random_32": row_const_rand32},
+            "4_dictionary_lookup_stitched": {"length_matched_32": row_lookup_len32, "random_32": row_lookup_rand32},
+            "5_fsq_v6_roundtrip_real_val": {"length_matched_32": row_fsq_len32, "random_32": row_fsq_rand32},
+            "6_unpadded_512_max360": {"length_matched_32": row_unpad_len, "random_32": row_unpad_rand},
+            "7_padded_1x_unrelated_signing": {"length_matched_32": row_pad1_len, "random_32": row_pad1_rand},
+            "8_padded_2x_unrelated_signing": {"length_matched_32": row_pad2_len, "random_32": row_pad2_rand},
+            "9_within_video_same_signer_K8": {"length_matched": row_wvid_len, "random": row_wvid_rand},
+        },
+    }
+    p = Path(f"/tmp/cheat_suite_len_matched_{role}.json")
+    p.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    HfApi(token=tok_hf).upload_file(
+        path_or_fileobj=str(p),
+        path_in_repo=f"{repo_subdir}/cheat_suite_len_matched_val_v2.json",
+        repo_id=DATA_REPO,
+        repo_type="dataset",
+        commit_message=f"Upload length-matched val_v2 cheat suite ({role}, len_r1={row_real_len32['r1']}, all_passed={out['pass_bar']['all_passed']})",
+    )
+    print(f"\n=== LENGTH-MATCHED CHEAT SUITE ({role}) ===", flush=True)
+    print(json.dumps(out, indent=2), flush=True)
+    return out
+
+
 @app.local_entrypoint()
-def main(role: str = "both") -> None:
+def main(role: str = "both", eval_only: bool = False) -> None:
+    if eval_only:
+        if role == "both":
+            f1 = eval_saved_matcher_len_matched.spawn(role="eval_judge")
+            f2 = eval_saved_matcher_len_matched.spawn(role="rl_reward")
+            print(json.dumps({"eval_judge": f1.get(), "rl_reward": f2.get()}, indent=2), flush=True)
+        else:
+            print(json.dumps(eval_saved_matcher_len_matched.remote(role=role), indent=2), flush=True)
+        return
     if role == "both":
         f_judge = train_and_verify_matcher.spawn(role="eval_judge", seed=42)
         f_rew = train_and_verify_matcher.spawn(role="rl_reward", seed=101)
