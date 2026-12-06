@@ -42,7 +42,7 @@ from asl_puppet.data.pose_schema import (
     extract_facial_nmm,
 )
 from asl_puppet.eval.eval_asl_model import generate_completions_hf, generate_completions_vllm
-from asl_puppet.eval.sign_recognizer import ASLCitizenSignRecognizer, spot_glosses_in_clip
+from asl_puppet.eval.sign_recognizer import ASLCitizenSignRecognizer, load_recognizer_checkpoint, spot_glosses_in_clip
 from asl_puppet.synthesis.sign_composer import SignComposerEngine, normalize_gloss_key, parse_asl_program
 from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
 from asl_puppet.tokenizer.train_fsq import _xy_to_viewer_entry, load_parquet_clips
@@ -328,7 +328,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model", type=str, required=True)
     p.add_argument("--hf-data-repo", type=str, default="iamaakar/asl")
     p.add_argument("--tokenizer-repo-path", type=str, default="tokenizer/fsq_v6_full/fsq_tokenizer.pt")
-    p.add_argument("--recognizer-repo-path", type=str, default="eval/asl_citizen_recognizer_k500/asl_citizen_recognizer.pt")
+    p.add_argument("--recognizer-repo-path", type=str, default="eval/asl_citizen_recognizer_v2_k500/asl_citizen_recognizer.pt")
     p.add_argument("--test-programs-jsonl", type=Path, default=None, help="Held-out unseen test sentences JSONL.")
     p.add_argument("--backend", choices=["auto", "vllm", "hf"], default="auto")
     p.add_argument("--batch-size", type=int, default=16)
@@ -376,10 +376,7 @@ def main() -> None:
     fsq = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).to(device).eval()
     fsq.load_state_dict(fckpt["state_dict"])
 
-    rckpt = torch.load(snap / args.recognizer_repo_path, map_location=device, weights_only=False)
-    recog_vocab: list[str] = rckpt["vocab"]
-    recognizer = ASLCitizenSignRecognizer(num_classes=len(recog_vocab), hidden_dim=int(rckpt.get("hidden_dim", 384))).to(device).eval()
-    recognizer.load_state_dict(rckpt["state_dict"])
+    recognizer, recog_vocab, rckpt = load_recognizer_checkpoint(snap / args.recognizer_repo_path, device=device)
     recog_norm_set = {normalize_gloss_key(g) for g in recog_vocab}
 
     # Load strictly unseen ASL-Citizen test clips (unseen signers!)

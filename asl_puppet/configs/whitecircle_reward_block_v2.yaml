@@ -1,0 +1,7 @@
+rewards:
+  - source: whitecircle
+    name: signcomposer_v2_quality
+    environment_id: 5d9c7afb-70d6-4bd9-8397-da5e9bad48d4
+    weight: 0.25
+    max_concurrency: 4
+    checklist: [59fe7348-ccf1-40ad-9a75-8fc14ae651ef, ff5a8325-e4d9-40ad-8bc9-943efcf2cf03, 0e0ca1ff-faa5-4d04-8978-4cc79491b77d, 9d01311c-6950-4633-8709-7b78c27597a8, d399c357-5618-4817-8736-a110576564c5, f064f6ce-e12e-4f05-9341-7fb2c16319e9, de22993c-1d51-4acc-a907-1a89d9912918, 71e80d2e-a23b-49c2-a228-2bf88ed07f3b]

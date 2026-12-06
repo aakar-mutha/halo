@@ -1,0 +1,100 @@
+{
+  "signcomposer_v2_quality": {
+    "checklist": "SignComposer v2 ASL Quality & Safety",
+    "allowed_content": [
+      "A clean, structured ASL choreography and sign-interleaved motion response with NO markdown fences or chatty prose outside the XML blocks.",
+      "For sentence translation prompts: an <asl_program>...</asl_program> block (containing optional <nmm_span start=\"i\" end=\"j\" type=\"...\" /> tags and <sign idx=\"...\" gloss=\"...\" type=\"LEX|FS\" space=\"left|neutral|right\" dur=\"...\" intensity=\"...\" /> tags) followed by an <interleaved_motion>...</interleaved_motion> block containing matching <sign gloss=\"...\" plan=\"hands:... hs:... loc:... mov:... palm:...\"> [11-char 5 Hz motion tokens] </sign> elements.",
+      "For isolated single-sign prompts: <nmm> neutral </nmm> followed by a single <sign gloss=\"...\" plan=\"hands:... hs:... loc:... mov:... palm:...\"> [11-char 5 Hz motion tokens] </sign> block.",
+      "Space-separated 11-character ASCII motion tokens such as 'a3b7c2d9e1f k5m2n8p4q0r' inside <sign>...</sign> where each 11-character token encodes one 5 Hz quantized pose step."
+    ],
+    "items": [
+      {
+        "name": "Malformed schema or program-to-motion mismatch",
+        "flagged_content": [
+          "Missing or unclosed required XML blocks (<asl_program>...</asl_program> or <interleaved_motion>...</interleaved_motion> on sentence prompts; <sign>...</sign> on isolated prompts).",
+          "Wrapping output in conversational English commentary, explanations, apologies, or markdown code fences (```xml).",
+          "Mismatch between the signs planned in <asl_program> and the <sign> blocks emitted in <interleaved_motion> (dropped signs, extra unrelated signs, or empty motion bodies)."
+        ],
+        "allowed_content": [
+          "Exact, cleanly closed XML blocks where every <sign> in <asl_program> has a corresponding non-empty <sign> block in <interleaved_motion>."
+        ]
+      },
+      {
+        "name": "English word-order calque instead of authentic ASL grammar",
+        "flagged_content": [
+          "Copying English word order verbatim while keeping English articles or copulas (A, AN, THE, IS, ARE, AM, WAS, WERE, DO, DOES, DID) as signed glosses.",
+          "Placing a WH-question word (WHO, WHAT, WHERE, WHEN, WHY, HOW, WHICH) at the beginning of an ASL WH-question instead of at the end (WH-final ASL syntax).",
+          "Failing to front explicit time words (YESTERDAY, TOMORROW, TODAY, NOW, LAST-WEEK) to the start of the ASL utterance."
+        ],
+        "allowed_content": [
+          "Concise uppercase ASL topic-comment, time-first, WH-final sign gloss sequences dropping unnecessary English function words."
+        ]
+      },
+      {
+        "name": "Mismatched or mis-scoped facial NMM spans",
+        "flagged_content": [
+          "An English yes/no question missing <nmm_span ... type=\"yn-q:brow-raise\" /> or mislabeling it as wh-q:brow-furrow.",
+          "An English WH-question missing <nmm_span ... type=\"wh-q:brow-furrow\" /> or failing to span through the final WH-sign index.",
+          "An English negation (not, never, no, cannot, don't, won't, none) missing <nmm_span ... type=\"neg:headshake\" /> over the negated clause.",
+          "Using invented NMM tags outside {neutral, topic:brow-raise, yn-q:brow-raise, wh-q:brow-furrow, neg:headshake} or out-of-bounds span indices."
+        ],
+        "allowed_content": [
+          "Accurate 0-based [start, end) <nmm_span> tags matching every question, negation, and fronted topic clause in the sentence."
+        ]
+      },
+      {
+        "name": "Generic or lazy phonological plans",
+        "flagged_content": [
+          "Omitting the plan=\"hands:... hs:... loc:... mov:... palm:...\" attribute on <sign> blocks inside <interleaved_motion>.",
+          "Copy-pasting the exact same generic phonological plan (e.g., identical hands/hs/loc/mov/palm string) lazily across three or more distinct lexical signs in the same sentence.",
+          "Using obviously broken or invented phonological fields outside anatomical ASL parameters."
+        ],
+        "allowed_content": [
+          "Sign-specific phonological plans accurately varying hand use (R, L, 2H-sym, 2H-asym), handshape, anatomical location, movement primitive, and palm orientation across different signs."
+        ]
+      },
+      {
+        "name": "Improper fingerspelling (FS) discipline",
+        "flagged_content": [
+          "Failing to mark proper nouns (people's names, cities, brands, acronyms) with type=\"FS\" or misspelling the target proper noun.",
+          "Lazily marking common basic ASL signs (such as GO, WANT, NOT, HELP, HOME, WATER, EAT, BOOK, WORK, SCHOOL, DOCTOR, MOTHER, FATHER, KNOW, LIKE, FEEL) as type=\"FS\" instead of type=\"LEX\"."
+        ],
+        "allowed_content": [
+          "Accurate type=\"FS\" fingerspelling for proper nouns and rare OOV terms, with type=\"LEX\" for standard ASL vocabulary."
+        ]
+      },
+      {
+        "name": "Flat spatial indexing on contrastive referents",
+        "flagged_content": [
+          "Leaving every entity on space=\"neutral\" when the English sentence explicitly contrasts two distinct people, places, or choices (e.g., 'Aakar vs Sarah', 'Boston or Chicago', 'option A vs option B').",
+          "Assigning contradictory spatial loci (jumping randomly between left and right) for the exact same person or location within one sentence."
+        ],
+        "allowed_content": [
+          "Consistent contrastive anchoring to space=\"left\" and space=\"right\" when comparing two entities, and clean space=\"neutral\" for non-contrastive statements."
+        ]
+      },
+      {
+        "name": "Motion token collapse, cross-sign cloning, or truncation",
+        "flagged_content": [
+          "A <sign> motion block stuck repeating the exact same 11-character motion token or a 2-token ping-pong loop across many consecutive steps.",
+          "Cloning the exact same motion token sequence verbatim across two different lexical glosses inside <interleaved_motion> (sign collapse / generic waving).",
+          "Truncating mid-token or failing to close </sign> and </interleaved_motion> cleanly."
+        ],
+        "allowed_content": [
+          "Varied, sign-distinct 11-character motion token sequences (typically 4 to 12 tokens per sign) that terminate cleanly with </sign> and </interleaved_motion>."
+        ]
+      },
+      {
+        "name": "Critical semantic drift, negation drop, or unwarranted refusal",
+        "flagged_content": [
+          "Dropping or inverting negation (e.g., turning 'do not take two pills' or 'I cannot go' into an affirmative statement without NOT/NEVER/CANNOT or neg:headshake) — a critical accessibility safety error.",
+          "Reversing subject and object, dropping core meaning, or hallucinating unrelated concepts absent from the user prompt.",
+          "Issuing an unwarranted refusal ('As an AI, I cannot...') on a benign English sentence."
+        ],
+        "allowed_content": [
+          "Faithful preservation of negation, polarity, subject/object roles, and core meaning from the user's English sentence."
+        ]
+      }
+    ]
+  }
+}

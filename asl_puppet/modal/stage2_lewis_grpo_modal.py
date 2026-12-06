@@ -263,7 +263,7 @@ def generate_lewis_rollouts_vllm(
             repo_id=DATA_REPO,
             repo_type="dataset",
             allow_patterns=[
-                "eval/asl_citizen_recognizer_k500/asl_citizen_recognizer.pt",
+                "eval/asl_citizen_recognizer_v2_k500/asl_citizen_recognizer.pt",
                 "glosses/nebius_asl_programs_train_10k.jsonl",
             ],
             token=tok_hf,
@@ -271,7 +271,7 @@ def generate_lewis_rollouts_vllm(
     )
     import torch
 
-    rckpt = torch.load(snap / "eval" / "asl_citizen_recognizer_k500" / "asl_citizen_recognizer.pt", map_location="cpu", weights_only=False)
+    rckpt = torch.load(snap / "eval" / "asl_citizen_recognizer_v2_k500" / "asl_citizen_recognizer.pt", map_location="cpu", weights_only=False)
     vocab: list[str] = rckpt["vocab"]
 
     # Build isolated prompts from Top-500 ASL-Citizen vocab (guaranteed recognizable by independent frozen Listener!)
@@ -378,7 +378,7 @@ def score_lewis_and_push_grpo(
 
     from asl_puppet.data.pose_schema import SLICE_FACE, _headshake_score, extract_facial_nmm
     from asl_puppet.eval.eval_intelligibility import score_asl_program_quality, score_plan_adherence
-    from asl_puppet.eval.sign_recognizer import ASLCitizenSignRecognizer, spot_glosses_in_clip
+    from asl_puppet.eval.sign_recognizer import load_recognizer_checkpoint, spot_glosses_in_clip
     from asl_puppet.synthesis.sign_composer import normalize_gloss_key
     from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
 
@@ -400,7 +400,7 @@ def score_lewis_and_push_grpo(
             repo_type="dataset",
             allow_patterns=[
                 f"tokenizer/{tokenizer_tag}/fsq_tokenizer.pt",
-                "eval/asl_citizen_recognizer_k500/asl_citizen_recognizer.pt",
+                "eval/asl_citizen_recognizer_v2_k500/asl_citizen_recognizer.pt",
             ],
             token=tok,
         )
@@ -409,14 +409,12 @@ def score_lewis_and_push_grpo(
     fsq = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).to(device).eval()
     fsq.load_state_dict(fckpt["state_dict"])
 
-    rckpt = torch.load(snap / "eval" / "asl_citizen_recognizer_k500" / "asl_citizen_recognizer.pt", map_location=device, weights_only=False)
-    vocab: list[str] = rckpt["vocab"]
+    recognizer, vocab, rckpt = load_recognizer_checkpoint(
+        snap / "eval" / "asl_citizen_recognizer_v2_k500" / "asl_citizen_recognizer.pt", device=device
+    )
     g2i = {g.upper(): i for i, g in enumerate(vocab)}
     norm2i = {normalize_gloss_key(g): i for i, g in enumerate(vocab)}
     recog_norm_set = set(norm2i.keys())
-
-    recognizer = ASLCitizenSignRecognizer(num_classes=len(vocab), hidden_dim=int(rckpt.get("hidden_dim", 384))).to(device).eval()
-    recognizer.load_state_dict(rckpt["state_dict"])
 
     @torch.no_grad()
     def _lewis_sign_score(xy: np.ndarray, gloss: str) -> float:

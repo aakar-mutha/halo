@@ -123,27 +123,60 @@ def sync_policies(client: Any, wc_mod: Any, environment_id: str, sets: dict[str,
 
 
 def run_smoke_test(client: Any, wc_mod: Any, environment_id: str, policy_ids: list[str]) -> dict[str, Any]:
-    """Send 1 clean ASL completion and 1 intentionally broken completion to verify live policy verdicts."""
+    """Send 1 clean SignComposer v2 completion + 2 broken/slop completions (subtle & obvious) to verify live verdicts."""
     sys_prompt = (
-        "You are an American Sign Language (ASL) translation and motion production assistant. "
-        "Given an English sentence, produce three structured blocks:\n"
-        "1. <gloss> ... </gloss> (uppercase silver ASL gloss in topic-comment grammar)\n"
-        "2. <nmm> ... </nmm> (facial/head non-manual markers: neutral, yn-q:brow-raise, wh-q:brow-furrow, neg:headshake, topic:brow-raise)\n"
-        "3. <motion> ... </motion> (5 Hz compact 6-part factored pose codes for torso, left/right arm, left/right hand, and face)."
+        "You are SignComposer, an expert American Sign Language (ASL) linguist and motion production assistant. "
+        "You translate English into true ASL grammar (time-first, topic-comment, WH-final, spatial loci, facial NMMs), "
+        "produce sign-interleaved phonological plans and 5 Hz factored pose motion codes."
     )
-    user_prompt = "Translate into ASL gloss, non-manual markers, and puppet motion codes:\nWhere did you put the keys? I cannot find them."
+    user_prompt = (
+        "Translate this English sentence into an <asl_program> (ASL grammar, LEX/FS signs, spatial loci, NMM spans) "
+        "followed by <interleaved_motion> sign-by-sign motion codes:\n"
+        "Where did Aakar not go yesterday, the library or the hospital?"
+    )
 
     samples = {
-        "good_asl": (
-            "<gloss> KEYS YOU PUT WHERE ME FIND CANNOT </gloss>\n"
-            "<nmm> neg:headshake, wh-q:brow-furrow </nmm>\n"
-            "<motion> a3b7c2d9e1f k5m2n8p4q0r g1h9j4k2m8n p2q6r1s5t9u </motion>"
+        "good_signcomposer_v2": (
+            "<asl_program>\n"
+            '  <nmm_span start="0" end="1" type="topic:brow-raise" />\n'
+            '  <nmm_span start="1" end="4" type="neg:headshake" />\n'
+            '  <nmm_span start="4" end="8" type="wh-q:brow-furrow" />\n'
+            '  <sign idx="0" gloss="YESTERDAY" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="1" gloss="AAKAR" type="FS" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="2" gloss="GO" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="3" gloss="NOT" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="4" gloss="LIBRARY" type="LEX" space="left" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="5" gloss="OR" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="6" gloss="HOSPITAL" type="LEX" space="right" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="7" gloss="WHERE" type="LEX" space="neutral" dur="1.00" intensity="1.15" />\n'
+            "</asl_program>\n"
+            "<interleaved_motion>\n"
+            '  <sign gloss="YESTERDAY" plan="hands:R hs:A-thumb loc:cheek mov:arc palm:side"> a1b2c3d4e5f b2c3d4e5f6g c3d4e5f6g7h d4e5f6g7h8i </sign>\n'
+            '  <sign gloss="FS:A-A-K-A-R" plan="hands:R hs:A-thumb loc:shoulder-R mov:shake palm:out"> e2f3g4h5i6j f3g4h5i6j7k g4h5i6j7k8m h5i6j7k8m9n </sign>\n'
+            '  <sign gloss="GO" plan="hands:2H-sym hs:1-index loc:neutral mov:out palm:side"> i1j2k3m4n5p j2k3m4n5p6q k3m4n5p6q7r m4n5p6q7r8s </sign>\n'
+            '  <sign gloss="NOT" plan="hands:R hs:A-thumb loc:chin mov:out palm:side"> n2p3q4r5s6t p3q4r5s6t7u q4r5s6t7u8v r5s6t7u8v9w </sign>\n'
+            '  <sign gloss="LIBRARY" plan="hands:R hs:L-open loc:shoulder-L mov:circle palm:out"> s1t2u3v4w5x t2u3v4w5x6y u3v4w5x6y7z v4w5x6y7z8a </sign>\n'
+            '  <sign gloss="OR" plan="hands:R hs:L-open loc:neutral mov:tap palm:in"> w1x2y3z4a5b x2y3z4a5b6c y3z4a5b6c7d z4a5b6c7d8e </sign>\n'
+            '  <sign gloss="HOSPITAL" plan="hands:R hs:H-pair loc:shoulder-R mov:tap palm:in"> A1B2C3D4E5F B2C3D4E5F6G C3D4E5F6G7H D4E5F6G7H8I </sign>\n'
+            '  <sign gloss="WHERE" plan="hands:R hs:1-index loc:neutral mov:shake palm:out"> E1F2G3H4I5J F2G3H4I5J6K G3H4I5J6K7M H4I5J6K7M8N </sign>\n'
+            "</interleaved_motion>"
         ),
-        "bad_english_missing_nmm": (
-            "Sure! Here is the translation:\n"
-            "<gloss> Where did you put the keys? I am not able to find them. </gloss>\n"
-            "<nmm> neutral </nmm>\n"
-            "<motion> a3b7c2d9e1f a3b7c2d9e1f a3b7c2d9e1f a3b7c2d9e1f a3b7c2d9e1f a3b7c2d9e1f a3b7c2d"
+        "subtle_bad_english_wh_dropped_neg_flat_space": (
+            "<asl_program>\n"
+            '  <sign idx="0" gloss="WHERE" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="1" gloss="DID" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="2" gloss="AAKAR" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="3" gloss="GO" type="FS" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="4" gloss="THE" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="5" gloss="LIBRARY" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="6" gloss="OR" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            '  <sign idx="7" gloss="HOSPITAL" type="LEX" space="neutral" dur="1.00" intensity="1.00" />\n'
+            "</asl_program>\n"
+            "<interleaved_motion>\n"
+            '  <sign gloss="WHERE" plan="hands:R hs:5-open loc:neutral mov:hold palm:out"> a1b2c3d4e5f a1b2c3d4e5f a1b2c3d4e5f a1b2c3d4e5f </sign>\n'
+            '  <sign gloss="LIBRARY" plan="hands:R hs:5-open loc:neutral mov:hold palm:out"> a1b2c3d4e5f a1b2c3d4e5f a1b2c3d4e5f a1b2c3d4e5f </sign>\n'
+            '  <sign gloss="HOSPITAL" plan="hands:R hs:5-open loc:neutral mov:hold palm:out"> a1b2c3d4e5f a1b2c3d4e5f a1b2c3d4e5f a1b2c3d4e5f </sign>\n'
+            "</interleaved_motion>"
         ),
     }
 

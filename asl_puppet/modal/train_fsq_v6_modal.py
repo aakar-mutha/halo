@@ -223,7 +223,7 @@ def train_fsq_v6(
             print(
                 f"Epoch {ep:02d}/{epochs} | loss={loss_sum/max(n_b,1):.4f} | "
                 f"wrist={vm['wrist_mpjpe']:.4f} hand={hand_avg:.4f} palm={vm['palm_facing_acc']:.3f} "
-                f"brow={vm['nmm_brow_raise_corr']:.3f} gates={vg['passed_count']}/{vg['total_count']}",
+                f"brow={vm['nmm_brow_raise_corr']:.3f} gates={vg['passed_count']}/{vg['total_gates']}",
                 flush=True,
             )
             if score < best_score:
@@ -245,8 +245,8 @@ def train_fsq_v6(
 
     val_m, val_g = _eval_split(h2s_val, val_baselines)
     test_m, test_g = _eval_split(h2s_test, test_baselines)
-    print(f"[fsq_v6] FULL H2S val_v2 gates: {val_g['passed_count']}/{val_g['total_count']}", flush=True)
-    print(f"[fsq_v6] FULL H2S test_v2 gates: {test_g['passed_count']}/{test_g['total_count']}", flush=True)
+    print(f"[fsq_v6] FULL H2S val_v2 gates: {val_g['passed_count']}/{val_g['total_gates']}", flush=True)
+    print(f"[fsq_v6] FULL H2S test_v2 gates: {test_g['passed_count']}/{test_g['total_gates']}", flush=True)
 
     # Also test axis-aligned serialization round-trip!
     sample_codes = model.encode_clip(h2s_test[0]["xy"])
@@ -301,16 +301,20 @@ def train_fsq_v6(
         "elapsed_sec": round(time.time() - t0, 1),
         "config": cfg.to_dict(),
     }
-    val_payload = build_gate_table_payload(val_m, val_baselines, val_g, {**run_meta, "eval_split": "val_v2"})
-    test_payload = build_gate_table_payload(test_m, test_baselines, test_g, {**run_meta, "eval_split": "test_v2"})
+    val_payload = build_gate_table_payload(
+        metrics=val_m, baselines=val_baselines, gates=val_g, run_meta={**run_meta, "eval_split": "val_v2"}
+    )
+    test_payload = build_gate_table_payload(
+        metrics=test_m, baselines=test_baselines, gates=test_g, run_meta={**run_meta, "eval_split": "test_v2"}
+    )
     (out_dir / "ceiling_b_gate_table.json").write_text(json.dumps(val_payload, indent=2), encoding="utf-8")
     (out_dir / "ceiling_b_gate_table_test.json").write_text(json.dumps(test_payload, indent=2), encoding="utf-8")
     (out_dir / "fsq_v6_summary.json").write_text(
         json.dumps(
             {
                 "run_meta": run_meta,
-                "val_gates_passed": f"{val_g['passed_count']}/{val_g['total_count']}",
-                "test_gates_passed": f"{test_g['passed_count']}/{test_g['total_count']}",
+                "val_gates_passed": f"{val_g['passed_count']}/{val_g['total_gates']}",
+                "test_gates_passed": f"{test_g['passed_count']}/{test_g['total_gates']}",
                 "test_metrics": test_m,
                 "recognizer_gate": recog_gate,
             },
@@ -325,13 +329,13 @@ def train_fsq_v6(
         path_in_repo=f"tokenizer/{tag}",
         repo_id=DATA_REPO,
         repo_type="dataset",
-        commit_message=f"Upload Axis-Aligned FSQ v6 ({tag}, stride={stride}, H2S+Citizen, test gates {test_g['passed_count']}/{test_g['total_count']})",
+        commit_message=f"Upload Axis-Aligned FSQ v6 ({tag}, stride={stride}, H2S+Citizen, test gates {test_g['passed_count']}/{test_g['total_gates']})",
     )
     return {
         "tag": tag,
         "best_epoch": best_ep,
-        "val_gates": f"{val_g['passed_count']}/{val_g['total_count']}",
-        "test_gates": f"{test_g['passed_count']}/{test_g['total_count']}",
+        "val_gates": f"{val_g['passed_count']}/{val_g['total_gates']}",
+        "test_gates": f"{test_g['passed_count']}/{test_g['total_gates']}",
         "recognizer_gate": recog_gate,
         "elapsed_sec": round(time.time() - t0, 1),
     }

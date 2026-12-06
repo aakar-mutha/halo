@@ -23,8 +23,165 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
+from asl_puppet.data.pose_schema import (
+    IDX_LWRIST,
+    IDX_NOSE,
+    IDX_RWRIST,
+    SLICE_FACE,
+    SLICE_LHAND,
+    SLICE_RHAND,
+)
 from asl_puppet.tokenizer.fsq_tokenizer import split_canonical_parts
 from asl_puppet.tokenizer.train_fsq import load_parquet_clips
+
+# Exact left<->right symmetry permutation for 123-pt canonical poses
+_BODY_MIRROR_PERM = np.array([0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11], dtype=np.int64)
+_FACE68_MIRROR_PERM = np.array(
+    list(range(16, -1, -1))                      # jaw 0..16 reversed
+    + [26, 25, 24, 23, 22, 21, 20, 19, 18, 17]   # brows swapped
+    + [27, 28, 29, 30, 35, 34, 33, 32, 31]       # nose bridge + nostrils
+    + [45, 44, 43, 42, 47, 46, 39, 38, 37, 36, 41, 40]  # eyes swapped
+    + [54, 53, 52, 51, 50, 49, 48, 59, 58, 57, 56, 55]  # outer lip
+    + [64, 63, 62, 61, 60, 67, 66, 65],          # inner lip
+    dtype=np.int64,
+)
+
+
+def mirror_canonical_pose(xy: np.ndarray) -> np.ndarray:
+    """Exact horizontal L<->R mirror of canonical [..., 123, 2] pose (makes recognizer handedness-invariant!)."""
+    out = xy.copy()
+    out[..., 0] = -out[..., 0]
+    body = out[..., :13, :][..., _BODY_MIRROR_PERM, :]
+    lhand = out[..., SLICE_RHAND, :].copy()
+    rhand = out[..., SLICE_LHAND, :].copy()
+    face = out[..., SLICE_FACE, :][..., _FACE68_MIRROR_PERM, :]
+    return np.concatenate([body, lhand, rhand, face], axis=-2).astype(np.float32)
+
+
+def canonical_to_stokoe_features(xy: torch.Tensor) -> torch.Tensor:
+    """Enriched Stokoe biomechanical features [B, T, 532]: factored pos+vel + location anchors + finger flexion/pinch + palm."""
+    base = canonical_to_kinematic_features(xy)  # [B, T, 484]
+
+    # 1. Anatomical location anchor vectors (wrist relative to nose, chin, and inter-wrist vector): 10 dims
+    lw = xy[..., IDX_LWRIST, :]
+    rw = xy[..., IDX_RWRIST, :]
+    nose = xy[..., IDX_NOSE, :]
+    chin = xy[..., 55 + 8, :]
+    anchors = torch.cat([lw - nose, rw - nose, lw - chin, rw - chin, lw - rw], dim=-1)  # [B, T, 10]
+    anchor_dists = torch.stack(
+        [
+            torch.linalg.norm(lw - nose, dim=-1),
+            torch.linalg.norm(rw - nose, dim=-1),
+            torch.linalg.norm(lw - chin, dim=-1),
+            torch.linalg.norm(rw - chin, dim=-1),
+            torch.linalg.norm(lw - rw, dim=-1),
+        ],
+        dim=-1,
+    )  # [B, T, 5]
+
+    # 2. Explicit handshape flexion, pinch, spread & 2D palm normal for both hands: 16 dims x 2 = 32 dims
+    def _hand_stokoe(h: torch.Tensor, sign: float) -> torch.Tensor:
+        loc = h - h[..., 0:1, :]
+        palm = torch.linalg.norm(loc[..., 9, :], dim=-1).clamp_min(1e-3)
+        # 5 tip extensions relative to wrist / palm
+        tips = [4, 8, 12, 16, 20]
+        exts = [torch.linalg.norm(loc[..., ti, :], dim=-1) / palm for ti in tips]
+        # 4 thumb-to-finger pinch distances / palm
+        pinches = [torch.linalg.norm(loc[..., 4, :] - loc[..., ti, :], dim=-1) / palm for ti in (8, 12, 16, 20)]
+        # 3 adjacent fingertip spreads / palm
+        spreads = [torch.linalg.norm(loc[..., a, :] - loc[..., b, :], dim=-1) / palm for a, b in ((8, 12), (12, 16), (16, 20))]
+        # 3 tip-to-MCP curl ratios (index, middle, ring)
+        curls = [torch.linalg.norm(loc[..., t, :] - loc[..., m, :], dim=-1) / palm for t, m in ((8, 5), (12, 9), (16, 13))]
+        # 2D palm-facing cross normal
+        vi = loc[..., 5, :]
+        vp = loc[..., 17, :]
+        cross = (vi[..., 0] * vp[..., 1] - vi[..., 1] * vp[..., 0]) / (
+            torch.linalg.norm(vi, dim=-1) * torch.linalg.norm(vp, dim=-1) + 1e-5
+        )
+        pf = torch.clamp(sign * cross, -1.0, 1.0)
+        return torch.stack([*exts, *pinches, *spreads, *curls, pf], dim=-1)  # [B, T, 16]
+
+    lh_f = _hand_stokoe(xy[..., SLICE_LHAND, :], sign=-1.0)
+    rh_f = _hand_stokoe(xy[..., SLICE_RHAND, :], sign=+1.0)
+
+    # 3. Hand speed scalar ratio (1 dim) -> total extra = 10 + 5 + 32 + 1 = 48 -> 484 + 48 = 532 dims
+    w_speed = torch.zeros((*xy.shape[:2], 1), device=xy.device, dtype=xy.dtype)
+    if xy.shape[1] >= 2:
+        w_speed[:, 1:, 0] = torch.linalg.norm(lw[:, 1:] - lw[:, :-1], dim=-1) + torch.linalg.norm(
+            rw[:, 1:] - rw[:, :-1], dim=-1
+        )
+    return torch.cat([base, anchors, anchor_dists, lh_f, rh_f, w_speed], dim=-1)
+
+
+class ASLCitizenSignRecognizerV2(nn.Module):
+    """High-accuracy Stokoe-feature + Multi-Scale Conv + Transformer + Cosine Classifier Sign Recognizer."""
+
+    def __init__(self, num_classes: int, *, hidden_dim: int = 384, dropout: float = 0.25) -> None:
+        super().__init__()
+        self.num_classes = num_classes
+        self.hidden_dim = hidden_dim
+        self.in_norm = nn.LayerNorm(532)
+        self.stem_k3 = nn.Conv1d(532, hidden_dim // 2, kernel_size=3, padding=1)
+        self.stem_k5 = nn.Conv1d(532, hidden_dim // 2, kernel_size=5, padding=2)
+        self.blocks = nn.Sequential(
+            _TemporalResBlock(hidden_dim, dropout=dropout),
+            _TemporalResBlock(hidden_dim, dropout=dropout),
+            _TemporalResBlock(hidden_dim, dropout=dropout),
+        )
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=hidden_dim,
+            nhead=6,
+            dim_feedforward=hidden_dim * 2,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=2)
+        self.attn_pool = nn.Linear(hidden_dim, 2)
+        self.proj = nn.Sequential(
+            nn.LayerNorm(hidden_dim * 2),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+        )
+        # Cosine similarity classifier with learnable temperature (sharp decision boundaries across 500-2731 classes)
+        self.weight = nn.Parameter(torch.empty(num_classes, hidden_dim))
+        nn.init.xavier_uniform_(self.weight)
+        self.logit_scale = nn.Parameter(torch.tensor(16.0))
+
+    def forward(self, xy: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        feats = self.in_norm(canonical_to_stokoe_features(xy))  # [B, T, 532]
+        ft = feats.transpose(1, 2)
+        h = torch.cat([self.stem_k3(ft), self.stem_k5(ft)], dim=1)
+        h = self.blocks(h).transpose(1, 2)  # [B, T, H]
+        key_pad = (~mask) if mask is not None else None
+        h = self.transformer(h, src_key_padding_mask=key_pad)
+
+        attn_logits = self.attn_pool(h)  # [B, T, 2]
+        if mask is not None:
+            attn_logits = attn_logits.masked_fill(~mask.unsqueeze(-1), -1e9)
+        w = torch.softmax(attn_logits, dim=1)
+        p0 = (h * w[..., 0:1]).sum(dim=1)
+        p1 = (h * w[..., 1:2]).sum(dim=1)
+        emb = F.normalize(self.proj(torch.cat([p0, p1], dim=-1)), dim=-1)
+        w_norm = F.normalize(self.weight, dim=-1)
+        scale = self.logit_scale.clamp(4.0, 32.0)
+        return scale * (emb @ w_norm.T)
+
+
+def load_recognizer_checkpoint(ckpt_path: str | Path, device: torch.device | str = "cpu") -> tuple[nn.Module, list[str], dict[str, Any]]:
+    """Load either v1 (`ASLCitizenSignRecognizer`) or v2 (`ASLCitizenSignRecognizerV2`) recognizer checkpoint."""
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    vocab: list[str] = ckpt["vocab"]
+    arch = ckpt.get("arch", "v1")
+    hdim = int(ckpt.get("hidden_dim", 384 if arch == "v2" else 256))
+    if arch == "v2":
+        model: nn.Module = ASLCitizenSignRecognizerV2(num_classes=len(vocab), hidden_dim=hdim).to(device).eval()
+    else:
+        model = ASLCitizenSignRecognizer(num_classes=len(vocab), hidden_dim=hdim).to(device).eval()
+    model.load_state_dict(ckpt["state_dict"])
+    return model, vocab, ckpt
 
 
 def canonical_to_kinematic_features(xy: torch.Tensor) -> torch.Tensor:
