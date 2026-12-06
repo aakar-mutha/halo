@@ -188,6 +188,7 @@ def compute_blind_spot_f1_from_probs(
             "recall_top5": 0.0,
             "precision_top1": 0.0,
             "length_penalty": 0.0,
+            "extra_cap": 0.0,
             "recall_len_top1": 0.0,
             "f1_top1": 0.0,
             "f1_top5": 0.0,
@@ -219,8 +220,11 @@ def compute_blind_spot_f1_from_probs(
     else:
         len_pen = 1.0
 
-    # Primary un-gameable & sign-drop-proof metric: STRICT Top-1 Recall x two-sided length penalty
-    recall_len_top1 = rec1 * len_pen
+    # Primary un-gameable, sign-drop-proof, AND filler-proof metric:
+    # STRICT Top-1 Recall x two-sided length penalty x extra-distinct-sign cap (+1 headroom for OOV/classifier)
+    n_pred = len(pred_top1_set)
+    extra_cap = float(min(1.0, (len(ref_set) + 1) / max(n_pred, 1)))
+    recall_len_top1 = rec1 * len_pen * extra_cap
     # Diagnostics only (never in headline or GRPO reward!)
     f1_top1 = (2.0 * rec1 * prec1 / (rec1 + prec1)) * len_pen if (rec1 + prec1) > 1e-6 else 0.0
     f1_top5 = (2.0 * rec5 * prec1 / (rec5 + prec1)) * len_pen if (rec5 + prec1) > 1e-6 else 0.0
@@ -230,6 +234,7 @@ def compute_blind_spot_f1_from_probs(
         "recall_top5": round(min(1.0, max(0.0, rec5)), 5),
         "precision_top1": round(min(1.0, max(0.0, prec1)), 5),
         "length_penalty": round(min(1.0, max(0.0, len_pen)), 5),
+        "extra_cap": round(min(1.0, max(0.0, extra_cap)), 5),
         "recall_len_top1": round(min(1.0, max(0.0, recall_len_top1)), 5),
         "f1_top1": round(min(1.0, max(0.0, f1_top1)), 5),
         "f1_top5": round(min(1.0, max(0.0, f1_top5)), 5),
