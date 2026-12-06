@@ -111,7 +111,7 @@ def _get_hf_token() -> str:
 
 @app.function(
     image=halo_train_image,
-    gpu="H200:2",
+    gpu="H200:4",
     volumes={"/mnt/halo": halo_vol},
     secrets=[hf_secret],
     timeout=6 * 3600,
@@ -121,7 +121,7 @@ def run_stage1_v2_sft(
     learning_rate: float = 2.5e-5,
     push_to_hub: bool = True,
 ) -> dict[str, Any]:
-    """Run untouched Halo 1.3.0 SFT on Sign-Interleaved `iamaakar/asl-puppet-sft-v2` (2x H200)."""
+    """Run untouched Halo 1.3.0 SFT on Sign-Interleaved `iamaakar/asl-puppet-sft-v2` (4x H200, ~1.8h)."""
     from huggingface_hub import HfApi
 
     halo_vol.reload()
@@ -135,13 +135,30 @@ def run_stage1_v2_sft(
         "sft",
         "/root/sft_ministral3_8b_asl_v2.yaml",
         "-n",
-        "2",
+        "4",
         "--",
         f"--output_dir={SFT_V2_CKPT_VOL}",
         f"--num_train_epochs={num_train_epochs}",
         f"--learning_rate={learning_rate}",
+        "--gradient_accumulation_steps=4",
+        "--save_only_model=false",
+        "--save_total_limit=1",
         "--report_to=none",
     ]
+    # Auto-resume ONLY if a full checkpoint (with optimizer/trainer state) exists from a prior preempted run
+    ckpt_root = Path(SFT_V2_CKPT_VOL)
+    if ckpt_root.exists():
+        resumable = sorted(
+            [p for p in ckpt_root.iterdir() if p.is_dir() and p.name.startswith("checkpoint-") and (p / "optimizer.pt").exists()],
+            key=lambda p: int(p.name.split("-")[-1]) if p.name.split("-")[-1].isdigit() else 0,
+        )
+        if resumable:
+            cmd.append(f"--resume_from_checkpoint={resumable[-1]}")
+        else:
+            # Clean any partial model-only checkpoints from an earlier interrupted run so HF save stays spotless
+            for p in list(ckpt_root.iterdir()):
+                if p.is_dir() and p.name.startswith("checkpoint-"):
+                    shutil.rmtree(p, ignore_errors=True)
     if push_to_hub:
         cmd.extend([f"--push_to_hub=true", f"--hub_model_id={SFT_V2_HUB_MODEL}", "--hub_private_repo=true"])
 
