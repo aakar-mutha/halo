@@ -242,7 +242,7 @@ def eval_intelligibility_modal(
         "--backend",
         "hf",
         "--batch-size",
-        "16",
+        "32",
         "--n-isolated",
         str(n_isolated),
         "--n-sentences",
@@ -958,10 +958,55 @@ def check_grpo_tripwire_checkpoints(
     return report
 
 
+@app.function(
+    image=score_image,
+    cpu=4,
+    memory=8192,
+    volumes={"/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+    timeout=1800,
+)
+def push_sft_v2_to_hub() -> dict[str, Any]:
+    """CPU-only (~$0.02): push the converged top-level Stage-1 v2 SFT model + run.log from halo-runs to private HF repo."""
+    from huggingface_hub import HfApi
+
+    t0 = time.time()
+    halo_vol.reload()
+    tok = _get_hf_token()
+    src = Path(SFT_V2_CKPT_VOL)
+    if not (src / "model.safetensors.index.json").exists():
+        raise FileNotFoundError(f"Missing model.safetensors.index.json in {src}")
+
+    api = HfApi(token=tok)
+    api.create_repo(repo_id=SFT_V2_HUB_MODEL, repo_type="model", private=True, exist_ok=True)
+    # Upload clean top-level model files only (skip checkpoint-* optimizer dirs!)
+    api.upload_folder(
+        folder_path=str(src),
+        repo_id=SFT_V2_HUB_MODEL,
+        repo_type="model",
+        ignore_patterns=["checkpoint-*", "checkpoint-*/*", "log/*"],
+        commit_message="Upload converged Stage-1 v2 SFT Ministral-3-8B (step 1400, ep 2.60, eval_acc=83.43%)",
+    )
+    run_log = src / "log" / "run.log"
+    if run_log.exists():
+        api.upload_file(
+            path_or_fileobj=str(run_log),
+            path_in_repo="halo_sft_v2_run.log",
+            repo_id=SFT_V2_HUB_MODEL,
+            repo_type="model",
+            commit_message="Upload Halo Stage-1 v2 SFT run.log",
+        )
+    res = {"hub_model_id": SFT_V2_HUB_MODEL, "elapsed_sec": round(time.time() - t0, 1)}
+    print("[push_sft_v2] DONE:", json.dumps(res), flush=True)
+    return res
+
+
 @app.local_entrypoint()
 def main(action: str = "sft") -> None:
     if action == "sft":
         print(json.dumps(run_stage1_v2_sft.remote(), indent=2), flush=True)
+    elif action == "push-sft-v2":
+        print(json.dumps(push_sft_v2_to_hub.remote(), indent=2), flush=True)
     elif action == "eval-base":
         print(
             json.dumps(
