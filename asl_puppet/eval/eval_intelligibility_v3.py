@@ -59,11 +59,11 @@ from asl_puppet.synthesis.sign_composer import normalize_gloss_key
 from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
 from asl_puppet.tokenizer.train_fsq import _xy_to_viewer_entry, load_parquet_clips
 
-# Real untouched human val ceilings on Matcher v3 (measured in train_matcher_v3_modal.py)
-MATCHER_V3_H2S_EVAL_HUMAN_R1 = 0.2338
-MATCHER_V3_H2S_RL_HUMAN_R1 = 0.3084
-MATCHER_V3_OA_UNSEEN_EVAL_HUMAN_R1 = 0.5781
-MATCHER_V3_OA_UNSEEN_RL_HUMAN_R1 = 0.6133
+# Real untouched human val ceilings on Matcher v4 (measured in train_matcher_v4_modal.py)
+MATCHER_V4_H2S_EVAL_HUMAN_R1 = 0.2789
+MATCHER_V4_H2S_RL_HUMAN_R1 = 0.3929
+MATCHER_V4_OA_UNSEEN_EVAL_HUMAN_R1 = 0.6289
+MATCHER_V4_OA_UNSEEN_RL_HUMAN_R1 = 0.7578
 
 _GLOSS_TAG_RE = re.compile(r"<gloss>(.*?)</gloss>", re.DOTALL | re.IGNORECASE)
 _ENGLISH_TAG_RE = re.compile(r"<english>(.*?)</english>", re.DOTALL | re.IGNORECASE)
@@ -116,6 +116,7 @@ def _load_mogloss_or_parquet_dir(dir_path: Path) -> list[dict[str, Any]]:
                     "english": str(r.get("english") or "").strip(),
                     "gloss": str(r.get("gloss") or "").strip(),
                     "nmm_tag": str(r.get("nmm_text_hint") or "neutral").strip() or "neutral",
+                    "fps": 15.0,
                     "xy": xy,
                 }
             )
@@ -316,8 +317,8 @@ def _decode_and_eval_fluent(
         "n_sentences": len(clips),
         "decodable_rate": round(sum(x is not None for x in xys) / max(len(clips), 1), 4),
         "mean_pred_steps": round(float(np.mean(step_lens)), 2) if step_lens else 0.0,
-        "matcher_v3_eval_judge": {k: v for k, v in m_judge.items() if k != "per_item_pen_hits"},
-        "matcher_v3_rl_reward": {k: v for k, v in m_rl.items() if k != "per_item_pen_hits"} if m_rl else None,
+        "matcher_v4_eval_judge": {k: v for k, v in m_judge.items() if k != "per_item_pen_hits"},
+        "matcher_v4_rl_reward": {k: v for k, v in m_rl.items() if k != "per_item_pen_hits"} if m_rl else None,
         "reward_vs_judge_gap": (
             round(m_rl["penalized_len_matched_r1"] - m_judge["penalized_len_matched_r1"], 4) if m_rl else None
         ),
@@ -335,8 +336,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tokenizer-repo-path", type=str, default="tokenizer/fsq_v8_handsharp/fsq_tokenizer.pt")
     p.add_argument("--eval-judge-repo-path", type=str, default="eval/rtmpose_eval_judge_v4_resnet_k2731/asl_citizen_recognizer.pt")
     p.add_argument("--reward-listener-repo-path", type=str, default="eval/rtmpose_recognizer_v4_rl_k2731/asl_citizen_recognizer.pt")
-    p.add_argument("--matcher-eval-judge-dir", type=str, default="eval/matcher_v3_eval_judge")
-    p.add_argument("--matcher-rl-reward-dir", type=str, default="eval/matcher_v3_rl_reward")
+    p.add_argument("--matcher-eval-judge-dir", type=str, default="eval/matcher_v4_eval_judge")
+    p.add_argument("--matcher-rl-reward-dir", type=str, default="eval/matcher_v4_rl_reward")
     p.add_argument("--backend", choices=["auto", "vllm", "hf"], default="auto")
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--n-h2s-sentences", type=int, default=128)
@@ -503,26 +504,28 @@ def main() -> None:
     # 4. Score every pillar cleanly
     h2s_res, h2s_xys = _decode_and_eval_fluent(
         fsq, h2s_sent_clips, outs["h2s_fluent"], matcher_judge, matcher_judge_tok, matcher_rl, matcher_rl_tok,
-        human_eval_r1=MATCHER_V3_H2S_EVAL_HUMAN_R1, human_rl_r1=MATCHER_V3_H2S_RL_HUMAN_R1, seed=args.seed,
+        human_eval_r1=MATCHER_V4_H2S_EVAL_HUMAN_R1, human_rl_r1=MATCHER_V4_H2S_RL_HUMAN_R1, seed=args.seed,
     )
     oa_res, oa_xys = _decode_and_eval_fluent(
         fsq, oa_sent_clips, outs["oa_unseen_fluent"], matcher_judge, matcher_judge_tok, matcher_rl, matcher_rl_tok,
-        human_eval_r1=MATCHER_V3_OA_UNSEEN_EVAL_HUMAN_R1, human_rl_r1=MATCHER_V3_OA_UNSEEN_RL_HUMAN_R1, seed=args.seed,
+        human_eval_r1=MATCHER_V4_OA_UNSEEN_EVAL_HUMAN_R1, human_rl_r1=MATCHER_V4_OA_UNSEEN_RL_HUMAN_R1, seed=args.seed,
     )
 
     def _score_iso(clips: list[dict[str, Any]], comps: list[str]) -> dict[str, Any]:
         xys: list[np.ndarray | None] = []
         plan_accs: list[float] = []
+        closed_sign_blocks = 0
         mp, mr = [], []
         for c, comp in zip(clips, comps, strict=True):
-            entries, merged, _ = fsq.parse_interleaved_signs(comp)
+            entries, merged, st = fsq.parse_interleaved_signs(comp)
+            if st.get("has_sign_blocks", 0.0) > 0.5:
+                closed_sign_blocks += 1
             codes = merged if len(merged["torso"]) >= 2 else fsq.text_to_codes(comp)[0]
             xy = fsq.decode_clip(codes) if len(codes["torso"]) >= 2 else None
             xys.append(xy)
             if xy is not None:
                 pa = score_plan_adherence(entries[0]["plan"] if entries else "", xy)
-                if pa["plan_fields"] > 0:
-                    plan_accs.append(pa["plan_match_acc"])
+                plan_accs.append(pa["plan_match_acc"] if pa["plan_fields"] > 0 else 0.0)
                 mp.append(xy)
                 mr.append(c["xy"])
         ev_j = score_isolated_clips_with_recognizer(eval_judge, judge_vocab, xys, [c["gloss"] for c in clips])
@@ -532,9 +535,10 @@ def main() -> None:
             else None
         )
         return {
+            "has_closed_sign_block_rate": round(closed_sign_blocks / max(len(clips), 1), 4),
             "eval_judge_resnet_v4": {k: v for k, v in ev_j.items() if k != "per_clip_scores"},
             "rl_reward_conformer_v4": {k: v for k, v in ev_r.items() if k != "per_clip_scores"} if ev_r else None,
-            "plan_adherence": round(float(np.mean(plan_accs)), 4) if plan_accs else 0.0,
+            "plan_adherence_all_clips": round(float(np.mean(plan_accs)), 4) if plan_accs else 0.0,
             "perm_centered_r1": trajectory_permutation_audit(mp, mr, n_samples=min(100, len(mp)))["centered_r1"],
             "_per_clip_scores": ev_j["per_clip_scores"],
         }
@@ -564,8 +568,8 @@ def main() -> None:
     # + 25% Fluent OpenASL Unseen-Signer (normalized Matcher v3 Eval Judge)
     # + 25% Isolated Sign Production (Disjoint ResNet v4 Judge avg Top-1/Top-5 on ASL-Citizen val)
     # + 25% Reverse Sign Reading (ASL-Citizen val isolated Top-1)
-    h2s_norm = float(h2s_res["matcher_v3_eval_judge"]["normalized_fluent_score"])
-    oa_norm = float(oa_res["matcher_v3_eval_judge"]["normalized_fluent_score"])
+    h2s_norm = float(h2s_res["matcher_v4_eval_judge"]["normalized_fluent_score"])
+    oa_norm = float(oa_res["matcher_v4_eval_judge"]["normalized_fluent_score"])
     iso_avg = 0.5 * (iso_cit_res["eval_judge_resnet_v4"]["recognizer_top1"] + iso_cit_res["eval_judge_resnet_v4"]["recognizer_top5"])
     headline_v3 = float(np.clip(0.25 * h2s_norm + 0.25 * oa_norm + 0.25 * iso_avg + 0.25 * rev_iso_acc, 0.0, 1.0))
 

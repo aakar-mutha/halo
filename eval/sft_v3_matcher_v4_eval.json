@@ -1,0 +1,160 @@
+{
+  "schema": "asl_puppet.multicorpus_intelligibility.v3",
+  "model": "/mnt/halo/checkpoints/sft-v3-ministral3-8b-asl-multicorpus/checkpoint-875",
+  "seed": 42,
+  "backend": "vllm",
+  "tokenizer": "tokenizer/fsq_v8_handsharp/fsq_tokenizer.pt",
+  "decoding": {
+    "fluent_temp": 0.8,
+    "fluent_rep_penalty": 1.06,
+    "iso_temp": 0.25,
+    "reverse_mcq_temp": 0.0
+  },
+  "headline_multicorpus_v3": 0.10862,
+  "fluent_how2sign_test_v2": {
+    "n_sentences": 128,
+    "decodable_rate": 1.0,
+    "mean_pred_steps": 38.26,
+    "matcher_v3_eval_judge": {
+      "raw_len_matched_r1": 0.0938,
+      "raw_random_r1": 0.1328,
+      "penalized_len_matched_r1": 0.0856,
+      "normalized_fluent_score": 0.2195,
+      "human_val_r1_anchor": 0.2789,
+      "mean_dur_pen": 0.9377,
+      "mean_duration_ratio": 1.606,
+      "mean_sim": 0.3248,
+      "n_evaluated": 128
+    },
+    "matcher_v3_rl_reward": {
+      "raw_len_matched_r1": 0.0859,
+      "raw_random_r1": 0.1719,
+      "penalized_len_matched_r1": 0.0825,
+      "normalized_fluent_score": 0.1417,
+      "human_val_r1_anchor": 0.3929,
+      "mean_dur_pen": 0.9377,
+      "mean_duration_ratio": 1.606,
+      "mean_sim": 0.3271,
+      "n_evaluated": 128
+    },
+    "reward_vs_judge_gap": -0.0031,
+    "permutation_audit": {
+      "n": 100.0,
+      "raw_r1": 0.0,
+      "raw_matched": 0.7196,
+      "raw_random": 0.7389,
+      "centered_r1": 0.01,
+      "centered_matched": 0.382,
+      "centered_random": 0.3826,
+      "vel_r1": 0.01,
+      "vel_matched": 0.1943,
+      "vel_random": 0.1972
+    }
+  },
+  "fluent_openasl_test_unseen": {
+    "n_sentences": 128,
+    "decodable_rate": 1.0,
+    "mean_pred_steps": 39.11,
+    "matcher_v3_eval_judge": {
+      "raw_len_matched_r1": 0.1641,
+      "raw_random_r1": 0.125,
+      "penalized_len_matched_r1": 0.1598,
+      "normalized_fluent_score": 0.215,
+      "human_val_r1_anchor": 0.6289,
+      "mean_dur_pen": 0.9396,
+      "mean_duration_ratio": 1.7775,
+      "mean_sim": 0.2397,
+      "n_evaluated": 128
+    },
+    "matcher_v3_rl_reward": {
+      "raw_len_matched_r1": 0.1328,
+      "raw_random_r1": 0.1484,
+      "penalized_len_matched_r1": 0.1276,
+      "normalized_fluent_score": 0.1326,
+      "human_val_r1_anchor": 0.7578,
+      "mean_dur_pen": 0.9396,
+      "mean_duration_ratio": 1.7775,
+      "mean_sim": 0.2604,
+      "n_evaluated": 128
+    },
+    "reward_vs_judge_gap": -0.0322,
+    "permutation_audit": {
+      "n": 100.0,
+      "raw_r1": 0.01,
+      "raw_matched": 0.7865,
+      "raw_random": 0.7756,
+      "centered_r1": 0.0,
+      "centered_matched": 0.4417,
+      "centered_random": 0.4416,
+      "vel_r1": 0.0,
+      "vel_matched": 0.281,
+      "vel_random": 0.2854
+    }
+  },
+  "isolated_asl_citizen_val_rtmpose": {
+    "eval_judge_resnet_v4": {
+      "n_evaluated": 150,
+      "decodable_rate": 1.0,
+      "recognizer_top1": 0.0,
+      "recognizer_top5": 0.0,
+      "recognizer_top10": 0.0133
+    },
+    "rl_reward_conformer_v4": {
+      "n_evaluated": 150,
+      "decodable_rate": 1.0,
+      "recognizer_top1": 0.0,
+      "recognizer_top5": 0.0133,
+      "recognizer_top10": 0.0133
+    },
+    "plan_adherence": 0.7256,
+    "perm_centered_r1": 0.02
+  },
+  "isolated_wlasl2000_val": {
+    "eval_judge_resnet_v4": {
+      "n_evaluated": 96,
+      "decodable_rate": 1.0,
+      "recognizer_top1": 0.0,
+      "recognizer_top5": 0.0312,
+      "recognizer_top10": 0.0312
+    },
+    "rl_reward_conformer_v4": {
+      "n_evaluated": 90,
+      "decodable_rate": 1.0,
+      "recognizer_top1": 0.0,
+      "recognizer_top5": 0.0222,
+      "recognizer_top10": 0.0333
+    },
+    "plan_adherence": 0.6903,
+    "perm_centered_r1": 0.0208
+  },
+  "reverse_isolated_citizen_val": {
+    "n_clips": 120,
+    "top1_exact_match": 0.0,
+    "top1_ci95": [
+      0.0,
+      0.0
+    ]
+  },
+  "reverse_continuous_sentences": {
+    "how2sign_test_v2": {
+      "n": 64,
+      "non_empty_rate": 1.0,
+      "mean_sem_cosine": 0.2881,
+      "content_word_f1": 0.0955,
+      "ret32_r1": 0.0469,
+      "ret32_r5": 0.3125
+    },
+    "openasl_test_unseen": {
+      "n": 64,
+      "non_empty_rate": 1.0,
+      "mean_sem_cosine": 0.1744,
+      "content_word_f1": 0.0701,
+      "ret32_r1": 0.1094,
+      "ret32_r5": 0.2812
+    }
+  },
+  "general_capability_mcq_acc": 0.9,
+  "gen_sec": 221.2,
+  "total_sec": 247.2,
+  "modal_elapsed_sec": 259.9
+}

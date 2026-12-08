@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import random
 import re
@@ -131,7 +132,12 @@ def train_asl_span_v2(
     matcher.eval()
     for p in matcher.parameters():
         p.requires_grad_(False)
-    print(f"[asl_span_v2] Loaded frozen text teacher from {m_path} ({m_ckpt.get('text_model_name')})", flush=True)
+    oa_r1_chk = float(
+        m_ckpt.get("meta", {}).get("benchmarks", {}).get("openasl_val", {}).get("len_matched_32", {}).get("r1", 1.0)
+    )
+    print(f"[asl_span_v2] Loaded frozen text teacher from {m_path} ({m_ckpt.get('text_model_name')}, OA_val_R1={oa_r1_chk:.3f})", flush=True)
+    if oa_r1_chk < 0.35:
+        raise RuntimeError(f"Refusing to train ASL-Span v2 on weak/collapsed teacher ({m_path}, OA_val_R1={oa_r1_chk:.3f})")
 
     max_text_len = 36
 
@@ -284,7 +290,17 @@ def train_asl_span_v2(
     ema_decay = 0.998
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=lr * 0.05)
+    # 1-epoch linear warmup -> cosine decay for 6-layer Conformer stability
+    total_steps_est = max(100, epochs * (clips_per_epoch // batch_size))
+    warmup_steps = max(50, clips_per_epoch // batch_size)
+
+    def _lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = min(1.0, float(step - warmup_steps) / float(max(1, total_steps_est - warmup_steps)))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
 
     mirror_perm = torch.tensor(_build_mirror_perm_123(), dtype=torch.long, device=device)
     stride = 3
@@ -641,9 +657,16 @@ def train_asl_span_v2(
             scale = model.logit_scale.exp().clamp(4.0, 40.0)
             labels = torch.arange(b, device=device)
 
-            with torch.no_grad():
-                dup = (tg @ tg.T) > 0.96
-                dup.fill_diagonal_(False)
+            # Immutable exact-string duplicate mask (zero possibility of embedding-collapse cheat!)
+            norm_txts = [_norm_en(t) for t in texts]
+            dup_np = np.zeros((b, b), dtype=np.bool_)
+            for ii in range(b):
+                ni = norm_txts[ii]
+                for jj in range(ii + 1, b):
+                    if ni == norm_txts[jj]:
+                        dup_np[ii, jj] = True
+                        dup_np[jj, ii] = True
+            dup = torch.from_numpy(dup_np).to(device)
 
             w_grid = torch.arange(max_clip_beats, device=device)[None, :]  # [1, W]
             nb_t = torch.from_numpy(n_beats).to(device)
@@ -693,6 +716,7 @@ def train_asl_span_v2(
                 gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 if torch.isfinite(gn):
                     opt.step()
+                    sched.step()
                     with torch.no_grad():
                         for pe, pm in zip(ema_model.parameters(), model.parameters()):
                             pe.data.mul_(ema_decay).add_(pm.data, alpha=1.0 - ema_decay)
@@ -742,9 +766,14 @@ def train_asl_span_v2(
                         sp_tm,
                     )
                     sp_logits = model.logit_scale.exp().clamp(4.0, 40.0) * sp_sim
-                    with torch.no_grad():
-                        sp_dup = (sp_tg @ sp_tg.T) > 0.96
-                        sp_dup.fill_diagonal_(False)
+                    sp_norm = [_norm_en(t) for t in sp_txt]
+                    sp_dup_np = np.zeros((len(sp_txt), len(sp_txt)), dtype=np.bool_)
+                    for ii in range(len(sp_txt)):
+                        for jj in range(ii + 1, len(sp_txt)):
+                            if sp_norm[ii] == sp_norm[jj]:
+                                sp_dup_np[ii, jj] = True
+                                sp_dup_np[jj, ii] = True
+                    sp_dup = torch.from_numpy(sp_dup_np).to(device)
                     sp_lbl = torch.arange(len(sp_txt), device=device)
                     l_sp_sem = 0.5 * (
                         F.cross_entropy(sp_logits.masked_fill(sp_dup, -1e4), sp_lbl)
@@ -765,7 +794,6 @@ def train_asl_span_v2(
                         loss_stream_sum += float(loss_b.detach().cpu())
                         n_s += 1
 
-        sched.step()
         ep_dt = time.time() - ep_t0
 
         if ep == 1 or ep % 2 == 0 or ep == epochs:

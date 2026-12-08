@@ -1,0 +1,145 @@
+{
+  "role": "eval_judge",
+  "version": "matcher_v4",
+  "motion_arch": "se_dilated_resnet",
+  "text_model_name": "BAAI/bge-base-en-v1.5",
+  "feature_version": "v4",
+  "fixed_len": 128,
+  "hidden_dim": 512,
+  "corpus_counts": {
+    "how2sign": 14986,
+    "openasl": 37369,
+    "youtube_asl": 90000,
+    "youtube_sl25_ase": 30000,
+    "asl_stem_wiki": 20000,
+    "iso_aux": 34516,
+    "tr_pool_total": 198191
+  },
+  "benchmarks": {
+    "how2sign_val_v2": {
+      "n_clips": 1729,
+      "len_matched_32": {
+        "r1": 0.2789,
+        "r3": 0.4682,
+        "r5": 0.5642,
+        "mrr": 0.4208,
+        "mean_sim": 0.3848,
+        "n": 1728
+      },
+      "random_32": {
+        "r1": 0.386,
+        "r3": 0.614,
+        "r5": 0.7274,
+        "mrr": 0.539,
+        "mean_sim": 0.3849,
+        "n": 1728
+      },
+      "within_video_k8": {
+        "group_size": 8,
+        "length_matched": true,
+        "chance_r1": 0.125,
+        "r1": 0.3922,
+        "r3": 0.726,
+        "mrr": 0.5904,
+        "mean_group_len_spread_frames": 64.9,
+        "n_clips": 1336,
+        "n_groups": 167
+      },
+      "cheat_wrong_sentence_len32": 0.0301,
+      "cheat_constant_pose_len32": 0.0521
+    },
+    "openasl_val": {
+      "n_clips": 737,
+      "len_matched_32": {
+        "r1": 0.6291,
+        "r3": 0.8057,
+        "r5": 0.8818,
+        "mrr": 0.7363,
+        "mean_sim": 0.4437,
+        "n": 736
+      },
+      "random_32": {
+        "r1": 0.7351,
+        "r3": 0.8927,
+        "r5": 0.9389,
+        "mrr": 0.8225,
+        "mean_sim": 0.444,
+        "n": 736
+      },
+      "within_video_k8": {
+        "group_size": 8,
+        "length_matched": true,
+        "chance_r1": 0.125,
+        "r1": 0.0,
+        "r3": 0.0,
+        "mrr": 0.0,
+        "mean_group_len_spread_frames": 0.0,
+        "n_clips": 0,
+        "n_groups": 0
+      },
+      "cheat_wrong_sentence_len32": 0.0272,
+      "cheat_constant_pose_len32": 0.0965
+    },
+    "openasl_test_unseen": {
+      "n_clips": 278,
+      "len_matched_32": {
+        "r1": 0.6289,
+        "r3": 0.8281,
+        "r5": 0.8945,
+        "mrr": 0.7445,
+        "mean_sim": 0.4434,
+        "n": 256
+      },
+      "random_32": {
+        "r1": 0.7539,
+        "r3": 0.8789,
+        "r5": 0.9336,
+        "mrr": 0.8293,
+        "mean_sim": 0.4431,
+        "n": 256
+      },
+      "within_video_k8": {
+        "group_size": 8,
+        "length_matched": true,
+        "chance_r1": 0.125,
+        "r1": 0.375,
+        "r3": 0.75,
+        "mrr": 0.6042,
+        "mean_group_len_spread_frames": 48.0,
+        "n_clips": 8,
+        "n_groups": 1
+      }
+    },
+    "youtube_asl_val": {
+      "n_clips": 559,
+      "len_matched_32": {
+        "r1": 0.5643,
+        "r3": 0.7206,
+        "r5": 0.8125,
+        "mrr": 0.675,
+        "mean_sim": 0.4149,
+        "n": 544
+      },
+      "random_32": {
+        "r1": 0.6324,
+        "r3": 0.807,
+        "r5": 0.8787,
+        "mrr": 0.7405,
+        "mean_sim": 0.4165,
+        "n": 544
+      },
+      "within_video_k8": {
+        "group_size": 8,
+        "length_matched": true,
+        "chance_r1": 0.125,
+        "r1": 0.375,
+        "r3": 0.6875,
+        "mrr": 0.5585,
+        "mean_group_len_spread_frames": 47.5,
+        "n_clips": 16,
+        "n_groups": 2
+      }
+    }
+  },
+  "elapsed_sec": 1973.9
+}

@@ -328,11 +328,11 @@ class _CausalSlidingConformerBlock(nn.Module):
         self.out_proj = nn.Linear(dim, dim)
         self.drop_attn = nn.Dropout(dropout)
 
-        # Strictly Causal Left-Padded Depthwise Separable Gated Conv
+        # Strictly Causal Left-Padded Depthwise Separable Gated Conv (per-timestep LayerNorm -> 0.0 future leak!)
         self.norm_conv = nn.LayerNorm(dim)
         self.pw1 = nn.Conv1d(dim, dim * 2, kernel_size=1)
         self.dw = nn.Conv1d(dim, dim, kernel_size=kernel_size, groups=dim)  # manual left-pad only!
-        self.gn = nn.GroupNorm(8, dim)
+        self.conv_ln = nn.LayerNorm(dim)
         self.pw2 = nn.Conv1d(dim, dim, kernel_size=1)
         self.drop_conv = nn.Dropout(dropout)
 
@@ -378,7 +378,8 @@ class _CausalSlidingConformerBlock(nn.Module):
         cv = self.norm_conv(x).transpose(1, 2)  # [B, C, T]
         cv = F.glu(self.pw1(cv), dim=1)
         cv = F.pad(cv, (self.conv_pad, 0))
-        cv = F.silu(self.gn(self.dw(cv)))
+        cv = self.dw(cv).transpose(1, 2)        # [B, T, C]
+        cv = F.silu(self.conv_ln(cv)).transpose(1, 2)  # strictly per-timestep LayerNorm (zero time mixing!)
         cv = self.drop_conv(self.pw2(cv)).transpose(1, 2)
         x = x + cv
 

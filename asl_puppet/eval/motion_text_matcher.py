@@ -274,19 +274,18 @@ class MotionTextMatcherV2(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         *,
-        mask_near_dup_texts: bool = True,
+        dup_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         m_glob, m_seg, seg_mask = self.encode_motion(xy, xy_mask)
         t_glob, t_tok, tok_mask = self.encode_text(input_ids, attention_mask)
         sim = self.similarity_matrix(m_glob, m_seg, seg_mask, t_glob, t_tok, tok_mask)
         scale = self.logit_scale.exp().clamp(4.0, 40.0)
         logits = scale * sim
-        if mask_near_dup_texts:
-            with torch.no_grad():
-                dup = (t_glob @ t_glob.T) > 0.96
-                dup.fill_diagonal_(False)
-            logits_m2t = logits.masked_fill(dup, -1e4)
-            logits_t2m = logits.T.masked_fill(dup, -1e4)
+        if dup_mask is not None:
+            # Immutable string-equality mask ONLY (never trainable cosine -> prevents collapse cheat!)
+            dm = dup_mask.to(device=xy.device, dtype=torch.bool)
+            logits_m2t = logits.masked_fill(dm, -1e4)
+            logits_t2m = logits.T.masked_fill(dm.T, -1e4)
         else:
             logits_m2t, logits_t2m = logits, logits.T
         labels = torch.arange(len(xy), device=xy.device)

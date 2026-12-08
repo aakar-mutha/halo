@@ -91,6 +91,49 @@ def publish_eval_sets_to_hf() -> dict[str, Any]:
 
 
 @app.function(
+    image=cpu_image,
+    cpu=4,
+    memory=16384,
+    timeout=1800,
+    volumes={"/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+)
+def push_checkpoint_to_public_hf(
+    vol_ckpt_dir: str,
+    hub_model_id: str,
+    commit_message: str = "Upload converged public checkpoint",
+) -> dict[str, Any]:
+    """CPU-only uploader: resolves final `checkpoint-*` if needed and uploads cleanly to PUBLIC HF."""
+    from huggingface_hub import HfApi
+
+    halo_vol.reload()
+    tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    api = HfApi(token=tok)
+    api.create_repo(repo_id=hub_model_id, repo_type="model", private=False, exist_ok=True)
+    if hasattr(api, "update_repo_settings"):
+        api.update_repo_settings(repo_id=hub_model_id, repo_type="model", private=False)
+
+    src = Path(vol_ckpt_dir)
+    if not (src / "config.json").exists():
+        ckpts = sorted(
+            [d for d in src.glob("checkpoint-*") if (d / "config.json").exists()],
+            key=lambda d: int(d.name.split("-")[-1]) if d.name.split("-")[-1].isdigit() else -1,
+        )
+        if not ckpts:
+            raise FileNotFoundError(f"No config.json or checkpoint-* found in {src}")
+        src = ckpts[-1]
+    print(f"[push_hf] Uploading {src} -> PUBLIC https://huggingface.co/{hub_model_id}", flush=True)
+    api.upload_folder(
+        folder_path=str(src),
+        repo_id=hub_model_id,
+        repo_type="model",
+        ignore_patterns=["optimizer.pt", "scheduler.pt", "rng_state*.pth"],
+        commit_message=commit_message,
+    )
+    return {"src": str(src), "hub_model_id": hub_model_id, "public": True}
+
+
+@app.function(
     image=eval_image,
     gpu="L40S",
     cpu=8,
@@ -142,6 +185,122 @@ def run_eval_v3(
     summary = json.loads((out_dir / "intelligibility_v3_summary.json").read_text(encoding="utf-8"))
     summary["modal_elapsed_sec"] = round(time.time() - t0, 1)
     return summary
+
+
+@app.function(
+    image=eval_image,
+    gpu="L40S",
+    cpu=4,
+    memory=32768,
+    timeout=900,
+    volumes={"/vol": data_vol, "/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+)
+def diagnose_isolated_sft_v3(
+    model: str = "/mnt/halo/checkpoints/sft-v3-ministral3-8b-asl-multicorpus/checkpoint-875",
+    n_samples: int = 12,
+) -> dict[str, Any]:
+    """Print 12 actual isolated + 12 actual reverse-isolated SFT v3 outputs + Recognizer top-5 + real FSQ roundtrip check!"""
+    import numpy as np
+    import torch
+    from transformers import AutoTokenizer
+    from vllm import LLM, SamplingParams
+
+    from asl_puppet.eval.eval_intelligibility import prompt_isolated_sign, prompt_reverse_read, score_plan_adherence
+    from asl_puppet.eval.eval_intelligibility_v3 import _load_mogloss_or_parquet_dir
+    from asl_puppet.eval.sign_recognizer import load_recognizer_checkpoint
+    from asl_puppet.synthesis.sign_composer import normalize_gloss_key
+    from asl_puppet.tokenizer.fsq_tokenizer import FSQConfig, FactoredASLTokenizer
+
+    data_vol.reload()
+    halo_vol.reload()
+    device = torch.device("cuda")
+
+    fckpt = torch.load("/vol/tokenizer/fsq_v8_handsharp/fsq_tokenizer.pt", map_location=device, weights_only=False)
+    fsq = FactoredASLTokenizer(FSQConfig.from_dict(fckpt["config"])).to(device).eval()
+    fsq.load_state_dict(fckpt["state_dict"])
+
+    rec_rl, vocab_rl, _ = load_recognizer_checkpoint("/vol/eval/rtmpose_recognizer_v4_rl_k2731/asl_citizen_recognizer.pt", device=device)
+    rec_ev, vocab_ev, _ = load_recognizer_checkpoint("/vol/eval/rtmpose_eval_judge_v4_resnet_k2731/asl_citizen_recognizer.pt", device=device)
+    norm2i_rl = {normalize_gloss_key(g): i for i, g in enumerate(vocab_rl)}
+    norm2i_ev = {normalize_gloss_key(g): i for i, g in enumerate(vocab_ev)}
+
+    cit_val = _load_mogloss_or_parquet_dir(Path("/vol/mogloss/asl_citizen/val"))
+    cit_val = [c for c in cit_val if normalize_gloss_key(c["gloss"]) in norm2i_rl and 9 <= len(c["xy"]) <= 60]
+    rng = __import__("random").Random(42)
+    rng.shuffle(cit_val)
+    iso_s = cit_val[:n_samples]
+    rev_s = cit_val[n_samples : 2 * n_samples]
+
+    # Quick sanity check: verify FSQ roundtrip on the EXACT SAME 12 real clips scores ~60%+ on rec_rl!
+    def _rec_pred(rec, vocab, norm2i, xy, true_g):
+        if xy is None or len(xy) < 3:
+            return {"ok": False}
+        tl = min(len(xy), 48)
+        arr = np.zeros((1, 48, 123, 2), dtype=np.float32)
+        msk = np.zeros((1, 48), dtype=np.bool_)
+        arr[0, :tl] = xy[:tl]
+        msk[0, :tl] = True
+        with torch.no_grad():
+            logits = rec(torch.from_numpy(arr).to(device), torch.from_numpy(msk).to(device))[0]
+            probs = torch.softmax(logits, dim=-1)
+        top5_i = logits.topk(5).indices.cpu().tolist()
+        tid = norm2i.get(normalize_gloss_key(true_g), -1)
+        rank = int((logits > logits[tid]).sum().item()) + 1 if tid >= 0 else -1
+        return {
+            "top5": [(vocab[i], round(float(probs[i].item()), 3)) for i in top5_i],
+            "true_rank": rank,
+            "true_prob": round(float(probs[tid].item()), 4) if tid >= 0 else 0.0,
+        }
+
+    rt_hits = 0
+    for c in iso_s:
+        xy_rt = fsq.decode_clip(fsq.encode_clip(c["xy"]))
+        if _rec_pred(rec_rl, vocab_rl, norm2i_rl, xy_rt, c["gloss"])["true_rank"] == 1:
+            rt_hits += 1
+
+    tok = AutoTokenizer.from_pretrained(model, trust_remote_code=True)
+    llm = LLM(model=model, dtype="bfloat16", max_model_len=4096, trust_remote_code=True)
+
+    iso_prompts = [tok.apply_chat_template(prompt_isolated_sign(normalize_gloss_key(c["gloss"])), tokenize=False, add_generation_prompt=True) for c in iso_s]
+    rev_prompts = [tok.apply_chat_template(prompt_reverse_read(fsq.codes_to_text(fsq.encode_clip(c["xy"]))), tokenize=False, add_generation_prompt=True) for c in rev_s]
+
+    iso_out = [o.outputs[0].text.strip() for o in llm.generate(iso_prompts, SamplingParams(temperature=0.25, top_p=0.92, repetition_penalty=1.03, max_tokens=450, seed=42))]
+    rev_out = [o.outputs[0].text.strip() for o in llm.generate(rev_prompts, SamplingParams(temperature=0.0, max_tokens=160, seed=42))]
+
+    iso_diag = []
+    for c, comp in zip(iso_s, iso_out, strict=True):
+        entries, merged, st = fsq.parse_interleaved_signs(comp)
+        codes = merged if len(merged["torso"]) >= 2 else fsq.text_to_codes(comp)[0]
+        xy = fsq.decode_clip(codes) if len(codes["torso"]) >= 2 else None
+        pa = score_plan_adherence(entries[0]["plan"] if entries else "", xy) if xy is not None else {}
+        iso_diag.append({
+            "true_gloss": c["gloss"],
+            "norm_gloss": normalize_gloss_key(c["gloss"]),
+            "real_frames": len(c["xy"]),
+            "pred_frames": len(xy) if xy is not None else 0,
+            "pred_steps": int(len(codes["torso"])),
+            "parse_stats": st,
+            "plan_adherence": pa,
+            "completion_head": comp[:240],
+            "rec_rl_conformer": _rec_pred(rec_rl, vocab_rl, norm2i_rl, xy, c["gloss"]),
+            "rec_ev_resnet": _rec_pred(rec_ev, vocab_ev, norm2i_ev, xy, c["gloss"]),
+        })
+
+    rev_diag = []
+    for c, comp in zip(rev_s, rev_out, strict=True):
+        rev_diag.append({
+            "true_gloss": c["gloss"],
+            "norm_gloss": normalize_gloss_key(c["gloss"]),
+            "real_frames": len(c["xy"]),
+            "completion": comp[:240],
+        })
+
+    return {
+        "real_fsq_roundtrip_rec_rl_top1": f"{rt_hits}/{n_samples}",
+        "iso_diag": iso_diag,
+        "rev_diag": rev_diag,
+    }
 
 
 def re_slug(s: str) -> str:

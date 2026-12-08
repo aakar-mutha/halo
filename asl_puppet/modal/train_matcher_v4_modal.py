@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -156,8 +157,8 @@ def train_and_verify_matcher_v4(
     epochs: int = 12,
     batch_size: int = 192,
     clips_per_epoch: int = 140000,
-    lr: float = 3.5e-4,
-    text_lr: float = 3.5e-5,
+    lr: float = 2.5e-4,
+    text_lr: float = 3.0e-5,
     seed: int = 42,
     push_to_hub: bool = True,
 ) -> dict[str, Any]:
@@ -329,7 +330,17 @@ def train_and_verify_matcher_v4(
             {"params": text_params, "lr": text_lr, "weight_decay": 1e-2},
         ]
     )
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=lr * 0.05)
+    # 1-epoch linear warmup -> cosine decay (essential for 6-layer Conformer stability!)
+    total_steps_est = max(100, epochs * (clips_per_epoch // batch_size))
+    warmup_steps = max(50, clips_per_epoch // batch_size)
+
+    def _lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = min(1.0, float(step - warmup_steps) / float(max(1, total_steps_est - warmup_steps)))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
 
     mirror_perm = torch.tensor(_build_mirror_perm_123(), dtype=torch.long, device=device)
     max_frames = 180
@@ -437,10 +448,20 @@ def train_and_verify_matcher_v4(
             msk_t = torch.from_numpy(msk).to(device)
             ids_t = enc["input_ids"].to(device)
             am_t = enc["attention_mask"].to(device)
+            # Immutable exact-string duplicate mask (zero possibility of embedding-collapse shortcut!)
+            norm_txts = [_norm_en(t) for t in texts]
+            dup_np = np.zeros((b, b), dtype=np.bool_)
+            for ii in range(b):
+                ni = norm_txts[ii]
+                for jj in range(ii + 1, b):
+                    if ni == norm_txts[jj]:
+                        dup_np[ii, jj] = True
+                        dup_np[jj, ii] = True
+            dup_t = torch.from_numpy(dup_np).to(device)
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                loss = model.contrastive_loss(xy_t, msk_t, ids_t, am_t, mask_near_dup_texts=True)
+                loss = model.contrastive_loss(xy_t, msk_t, ids_t, am_t, dup_mask=dup_t)
             if not torch.isfinite(loss):
                 opt.zero_grad(set_to_none=True)
                 continue
@@ -450,6 +471,7 @@ def train_and_verify_matcher_v4(
                 opt.zero_grad(set_to_none=True)
                 continue
             opt.step()
+            sched.step()
 
             # EMA update
             with torch.no_grad():
@@ -459,7 +481,6 @@ def train_and_verify_matcher_v4(
             loss_sum += float(loss.detach().cpu())
             n_ok += 1
 
-        sched.step()
         ep_dt = time.time() - ep_t0
 
         if ep == 1 or ep % 2 == 0 or ep == epochs:
@@ -475,6 +496,8 @@ def train_and_verify_matcher_v4(
                 f"within_vid_k8={r_vid['r1']:.2%}",
                 flush=True,
             )
+            if ep == 2 and r_len["r1"] < 0.12:
+                raise RuntimeError(f"Fast collapse guard triggered at Ep 2: dev_len32 R@1={r_len['r1']:.4f}")
             if score > best_score:
                 best_score = score
                 best_state = {k: v.detach().cpu().clone() for k, v in ev_m.state_dict().items()}

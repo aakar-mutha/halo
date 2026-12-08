@@ -101,6 +101,20 @@ def _norm_en(s: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s\?']", "", (s or "").lower())).strip()
 
 
+def _resolve_latest_ckpt(root: str, fallback: str) -> str:
+    p = Path(root)
+    if (p / "config.json").exists():
+        return str(p)
+    if p.exists():
+        ckpts = sorted(
+            [d for d in p.glob("checkpoint-*") if (d / "config.json").exists()],
+            key=lambda d: int(d.name.split("-")[-1]) if d.name.split("-")[-1].isdigit() else -1,
+        )
+        if ckpts:
+            return str(ckpts[-1])
+    return fallback
+
+
 def _set_public(api: Any, repo_id: str, repo_type: str) -> None:
     if hasattr(api, "update_repo_settings"):
         api.update_repo_settings(repo_id=repo_id, repo_type=repo_type, private=False)
@@ -156,8 +170,8 @@ def generate_grpo_v3_rollouts_vllm(
     tok_hf = _get_hf_token()
     device = torch.device("cuda")
 
-    # Resolve model path (local volume checkpoint if present, else PUBLIC HF SFT v3 repo)
-    mdl = model_path if Path(model_path).exists() else SFT_V3_HUB
+    # Resolve model path (latest local checkpoint-* if present, else PUBLIC HF SFT v3 repo)
+    mdl = _resolve_latest_ckpt(model_path, SFT_V3_HUB)
     print(f"[grpo_v3_gen] Generating K={k_rollouts} rollouts from {mdl}", flush=True)
 
     # 1. Build global forbidden eval sentence index (100% zero leakage!)
@@ -309,21 +323,29 @@ def generate_grpo_v3_rollouts_vllm(
     tok = AutoTokenizer.from_pretrained(mdl, trust_remote_code=True)
     llm = LLM(model=mdl, dtype="bfloat16", max_model_len=4096, trust_remote_code=True)
 
-    sp_map = {
-        "fluent": SamplingParams(n=k_rollouts, temperature=0.88, top_p=0.94, repetition_penalty=1.06, max_tokens=850, seed=seed),
-        "iso": SamplingParams(n=k_rollouts, temperature=0.75, top_p=0.94, repetition_penalty=1.03, max_tokens=380, seed=seed),
-        "rev": SamplingParams(n=k_rollouts, temperature=0.65, top_p=0.94, repetition_penalty=1.0, max_tokens=180, seed=seed),
+    sp_cfg = {
+        "fluent": {"temperature": 0.88, "top_p": 0.94, "repetition_penalty": 1.06, "max_tokens": 650},
+        "iso": {"temperature": 0.80, "top_p": 0.94, "repetition_penalty": 1.08, "max_tokens": 360},
+        "rev": {"temperature": 0.65, "top_p": 0.94, "repetition_penalty": 1.0, "max_tokens": 160},
     }
 
-    for sp_key, sp in sp_map.items():
+    # IMPORTANT: vLLM v0.32.0 V1 EngineCore deadlocks on Mistral3ForConditionalGeneration when SamplingParams(n>1).
+    # Replicating prompts with n=1 + distinct seeds avoids the bug while keeping full KV prefix caching!
+    for sp_key, cfg in sp_cfg.items():
         idxs = [i for i, it in enumerate(items) if it["sampling"] == sp_key]
         if not idxs:
             continue
         rendered = [tok.apply_chat_template(items[i]["prompt"], tokenize=False, add_generation_prompt=True) for i in idxs]
-        outs = llm.generate(rendered, sp)
-        for i, o in zip(idxs, outs, strict=True):
-            items[i]["completions"] = [cand.text.strip() for cand in o.outputs]
-        print(f"[grpo_v3_gen] Generated {len(idxs)} x K={k_rollouts} for group '{sp_key}'", flush=True)
+        exp_prompts = [p for p in rendered for _ in range(k_rollouts)]
+        exp_sps = [
+            SamplingParams(n=1, seed=seed + r * 1009 + ki, **cfg)
+            for ki in range(len(rendered))
+            for r in range(k_rollouts)
+        ]
+        outs = llm.generate(exp_prompts, exp_sps)
+        for j, i in enumerate(idxs):
+            items[i]["completions"] = [outs[j * k_rollouts + r].outputs[0].text.strip() for r in range(k_rollouts)]
+        print(f"[grpo_v3_gen] Group '{sp_key}': {len(idxs)} x K={k_rollouts} DONE", flush=True)
 
     out_path = Path("/vol/eval/grpo_v3_raw_rollouts.jsonl")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -346,9 +368,10 @@ def generate_grpo_v3_rollouts_vllm(
 def score_grpo_v3_and_push(
     matcher_rl_dir: str = "/vol/eval/matcher_v4_rl_reward",
     recog_rl_path: str = "/vol/eval/rtmpose_recognizer_v4_rl_k2731/asl_citizen_recognizer.pt",
-    wc_sample_groups: int = 80,
+    wc_sample_groups: int = 24,
     wc_weight: float = 0.12,
     min_reward_spread: float = 0.04,
+    push_to_hub: bool = False,
 ) -> dict[str, Any]:
     """Score K=8 rollouts strictly via RL-side models (Matcher v4 rl_reward + Recognizer v4 Conformer + White Circle) -> PUBLIC HF."""
     import numpy as np
@@ -448,11 +471,18 @@ def score_grpo_v3_and_push(
             rank_r = 1.0 if rank == 0 else (0.65 if rank < 5 else (0.30 if rank < 10 else 0.0))
             margin_r = float(np.clip((pos_s - neg_top3 + 0.10) / 0.30, 0.0, 1.0))
 
-            # Two-sided duration guard (0.45x .. 2.2x expected length)
+            # Tightened two-sided duration guard (1.0 ONLY inside [0.75x, 1.30x]; steep decay kills over-long stuffing!)
             ratio = len(xy) / max(exp_f, 9.0)
-            dur_pen = 1.0 if (0.45 <= ratio <= 2.2) else float(max(0.0, min(ratio / 0.45, 2.2 / max(ratio, 1e-4))))
+            if 0.75 <= ratio <= 1.30:
+                dur_pen = 1.0
+            elif ratio < 0.75:
+                dur_pen = float(np.exp(-3.0 * (0.75 - ratio)))
+            else:
+                dur_pen = float(np.exp(-2.2 * (ratio - 1.30)))
+            # Clean closing-tag gate (must actually emit </motion> or </sign>, zero max-token truncation!)
+            clean_stop = 1.0 if ("</motion>" in comp.lower() or "</sign>" in comp.lower()) else 0.25
             af = _anti_freeze(codes)
-            r = (0.50 * margin_r + 0.35 * rank_r + 0.15 * float(np.clip((pos_s + 0.2) / 0.8, 0.0, 1.0))) * dur_pen * (0.4 + 0.6 * af)
+            r = (0.50 * margin_r + 0.35 * rank_r + 0.15 * float(np.clip((pos_s + 0.2) / 0.8, 0.0, 1.0))) * dur_pen * clean_stop * (0.3 + 0.7 * af)
             rews.append(round(float(np.clip(r, 0.0, 1.0)), 5))
         return rews
 
@@ -574,12 +604,21 @@ def score_grpo_v3_and_push(
 
     grpo_rows: list[dict[str, Any]] = []
     by_kind_kept: Counter[str] = Counter()
+    by_kind_stats: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     for g in scored_groups:
         wc_l = g.get("wc_rewards") or [None] * len(g["completions"])
         fin = [
             round(float(np.clip((1.0 - wc_weight) * br + wc_weight * wr if wr is not None else br, 0.0, 1.0)), 5)
             for br, wr in zip(g["base_rewards"], wc_l, strict=True)
         ]
+        k = g["kind"]
+        by_kind_stats[k]["best"].append(max(fin))
+        by_kind_stats[k]["worst"].append(min(fin))
+        by_kind_stats[k]["spread"].append(max(fin) - min(fin))
+        by_kind_stats[k]["any_strong"].append(1.0 if max(fin) >= 0.50 else 0.0)
+        if k in ("fluent", "isolated"):
+            closed_cnt = sum(1 for c in g["completions"] if ("</motion>" in c.lower() or "</sign>" in c.lower()))
+            by_kind_stats[k]["clean_stop_rate"].append(closed_cnt / max(len(g["completions"]), 1))
         if max(fin) - min(fin) < min_reward_spread:
             continue
         grpo_rows.append(
@@ -589,40 +628,49 @@ def score_grpo_v3_and_push(
                 "rewards": fin,
             }
         )
-        by_kind_kept[g["kind"]] += 1
+        by_kind_kept[k] += 1
 
-    out_dir = Path("/tmp/asl_puppet_grpo_v3_repo")
+    per_kind_summary = {
+        k: {m: round(float(np.mean(v)), 4) for m, v in md.items()}
+        for k, md in by_kind_stats.items()
+    }
+
+    out_dir = Path("/vol/eval/grpo_v3_scored")
     (out_dir / "data").mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(grpo_rows), out_dir / "data" / "train-00000-of-00001.parquet", compression="zstd")
 
     summary = {
         "repo": GRPO_V3_DATA_REPO,
-        "public": True,
+        "pushed_to_hub": push_to_hub,
         "matcher_rl_used": str(m_dir),
-        "num_groups": len(grpo_rows),
+        "total_prompt_groups": len(scored_groups),
+        "kept_groups": len(grpo_rows),
         "kept_by_kind": dict(by_kind_kept),
+        "per_kind_diagnostics": per_kind_summary,
         "mean_best": round(float(np.mean([max(r["rewards"]) for r in grpo_rows])), 4) if grpo_rows else 0.0,
         "mean_worst": round(float(np.mean([min(r["rewards"]) for r in grpo_rows])), 4) if grpo_rows else 0.0,
         "wc_verdicts": wc_calls,
         "elapsed_sec": round(time.time() - t0, 1),
     }
     (out_dir / "grpo_v3_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    (out_dir / "README.md").write_text(
-        "---\nlicense: cc-by-nc-4.0\nconfigs:\n  - config_name: default\n    data_files:\n      - split: train\n        path: data/train-*.parquet\n---\n\n"
-        f"# ASL Puppet Multi-Corpus Contrastive GRPO v3 Dataset ({len(grpo_rows)} groups)\n\n"
-        f"Pre-scored K=8 rollouts scored strictly via RL-only models (`{m_dir.name}` + `Recognizer v4 Conformer` + White Circle).\n",
-        encoding="utf-8",
-    )
+    data_vol.commit()
 
-    api = HfApi(token=tok_hf)
-    api.create_repo(repo_id=GRPO_V3_DATA_REPO, repo_type="dataset", private=False, exist_ok=True)
-    _set_public(api, GRPO_V3_DATA_REPO, "dataset")
-    api.upload_folder(
-        folder_path=str(out_dir),
-        repo_id=GRPO_V3_DATA_REPO,
-        repo_type="dataset",
-        commit_message=f"Upload PUBLIC Multi-Corpus GRPO v3 ({len(grpo_rows)} groups, {wc_calls} WC verdicts)",
-    )
+    if push_to_hub:
+        (out_dir / "README.md").write_text(
+            "---\nlicense: cc-by-nc-4.0\nconfigs:\n  - config_name: default\n    data_files:\n      - split: train\n        path: data/train-*.parquet\n---\n\n"
+            f"# ASL Puppet Multi-Corpus Contrastive GRPO v3 Dataset ({len(grpo_rows)} groups)\n\n"
+            f"Pre-scored K=8 rollouts scored strictly via RL-only models (`{m_dir.name}` + `Recognizer v4 Conformer` + White Circle).\n",
+            encoding="utf-8",
+        )
+        api = HfApi(token=tok_hf)
+        api.create_repo(repo_id=GRPO_V3_DATA_REPO, repo_type="dataset", private=False, exist_ok=True)
+        _set_public(api, GRPO_V3_DATA_REPO, "dataset")
+        api.upload_folder(
+            folder_path=str(out_dir),
+            repo_id=GRPO_V3_DATA_REPO,
+            repo_type="dataset",
+            commit_message=f"Upload PUBLIC Multi-Corpus GRPO v3 ({len(grpo_rows)} groups, {wc_calls} WC verdicts)",
+        )
     print("[grpo_v3_score] SUMMARY:", json.dumps(summary, indent=2), flush=True)
     return summary
 
@@ -650,7 +698,7 @@ def run_stage2_grpo_v3(
         api.create_repo(repo_id=GRPO_V3_HUB, repo_type="model", private=False, exist_ok=True)
         _set_public(api, GRPO_V3_HUB, "model")
 
-    base_ckpt = SFT_V3_VOL if Path(SFT_V3_VOL).exists() else SFT_V3_HUB
+    base_ckpt = _resolve_latest_ckpt(SFT_V3_VOL, SFT_V3_HUB)
     # Clear out_dir & keep log OUTSIDE out_dir so Halo's empty-dir check passes cleanly!
     shutil.rmtree(GRPO_V3_VOL, ignore_errors=True)
     log_path = Path("/mnt/halo/checkpoints/halo_grpo_v3_run.log")
@@ -703,12 +751,13 @@ Stage-2 post-trained from `{SFT_V3_HUB}` using untouched **Halo 1.3.0 Offline GR
 with dense contrastive rewards from `Matcher v4 rl_reward`, `Recognizer v4 Conformer`, exact reverse reading,
 physical duration/anti-freeze gates, and White Circle policy auditing.
 """
-        (Path(GRPO_V3_VOL) / "README.md").write_text(card, encoding="utf-8")
+        upload_src = Path(_resolve_latest_ckpt(GRPO_V3_VOL, GRPO_V3_VOL))
+        (upload_src / "README.md").write_text(card, encoding="utf-8")
         api.upload_folder(
-            folder_path=GRPO_V3_VOL,
+            folder_path=str(upload_src),
             repo_id=GRPO_V3_HUB,
             repo_type="model",
-            ignore_patterns=["checkpoint-*", "checkpoint-*/*"],
+            ignore_patterns=["optimizer.pt", "scheduler.pt", "rng_state*.pth"],
             commit_message=f"Upload PUBLIC Ministral-3-8B Multi-Corpus GRPO v3 ({num_train_epochs} ep, {elapsed}s)",
         )
         print(f"[grpo_v3] Uploaded cleanly to https://huggingface.co/{GRPO_V3_HUB}", flush=True)
