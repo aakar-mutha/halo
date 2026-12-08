@@ -1,0 +1,28 @@
+{
+  "repo": "iamaakar/asl-puppet-sft-v3",
+  "public": true,
+  "flipped_public": [
+    "dataset:iamaakar/asl",
+    "dataset:iamaakar/asl-puppet-sft",
+    "dataset:iamaakar/asl-puppet-grpo",
+    "dataset:iamaakar/asl-puppet-sft-v2",
+    "model:iamaakar/ministral3-8b-asl-sft-v2"
+  ],
+  "tokenizer_tag": "fsq_v8_handsharp",
+  "total_rows": 146110,
+  "task_counts": {
+    "fluent_how2sign": 28610,
+    "fluent_openasl": 20000,
+    "fluent_youtube_asl": 15000,
+    "fluent_youtube_sl25_ase": 5500,
+    "fluent_asl_stem_wiki": 5000,
+    "reverse_sentence_read": 15000,
+    "isolated_prod_cit": 15000,
+    "isolated_prod_wlasl": 5000,
+    "isolated_prod_signbank": 2000,
+    "reverse_isolated_read": 15000,
+    "general_ultrachat": 16000,
+    "general_gsm8k": 4000
+  },
+  "elapsed_sec": 440.8
+}

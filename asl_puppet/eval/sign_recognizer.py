@@ -224,14 +224,302 @@ class ASLCitizenSignRecognizerV3(nn.Module):
         return self.head(torch.cat([p0, p1], dim=-1))
 
 
+# Hand bone pairs within 21-pt hand (parent -> child) for scale-invariant finger orientation
+_HAND_BONE_PARENTS = (0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 0, 13, 14, 15, 0, 17, 18, 19)
+_HAND_BONE_CHILDREN = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)
+
+
+def canonical_to_stokoe_v4_features(xy: torch.Tensor) -> torch.Tensor:
+    """Rich 692-dim scale-invariant Stokoe V4 features for high-accuracy 2,731-class ISLR.
+
+    Extends 532-dim `canonical_to_stokoe_features` with (+160 dims):
+      1. Palm-length-normalized 20-pt local hand coordinates (40 x 2 = 80 dims) — removes webcam perspective scale drift!
+      2. Unit finger-bone direction vectors for 10 key finger bones x 2 hands (40 dims) — crisp handshape orientation!
+      3. Extra anatomical location anchors: wrists relative to forehead (brow mid), chest (mid-shoulder),
+         left/right shoulders + fingertip-to-fingertip inter-hand contact distances (20 dims)!
+      4. Wrist + elbow + handshape 2nd-order acceleration (20 dims) — captures taps, flicks, & repeated strokes!
+    """
+    base = canonical_to_stokoe_features(xy)  # [B, T, 532]
+
+    lh = xy[..., SLICE_LHAND, :]  # [B, T, 21, 2]
+    rh = xy[..., SLICE_RHAND, :]  # [B, T, 21, 2]
+
+    def _norm_hand_and_bones(h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        loc = h - h[..., 0:1, :]
+        palm = torch.linalg.norm(loc[..., 9, :], dim=-1, keepdim=True).unsqueeze(-1).clamp_min(1e-3)
+        norm_pts = (loc[..., 1:, :] / palm).clamp(-4.0, 4.0).reshape(*h.shape[:2], 40)
+        # 10 key bones per hand (2 per finger: proximal + distal)
+        key_idx = (1, 3, 5, 7, 9, 11, 13, 15, 17, 19)
+        p_idx = [_HAND_BONE_PARENTS[i] for i in key_idx]
+        c_idx = [_HAND_BONE_CHILDREN[i] for i in key_idx]
+        bv = h[..., c_idx, :] - h[..., p_idx, :]
+        bu = bv / torch.linalg.norm(bv, dim=-1, keepdim=True).clamp_min(1e-4)
+        return norm_pts, bu.reshape(*h.shape[:2], 20)
+
+    lh_n, lh_b = _norm_hand_and_bones(lh)
+    rh_n, rh_b = _norm_hand_and_bones(rh)
+
+    # Extra anatomical location anchors & inter-hand contact (20 dims)
+    lw = xy[..., IDX_LWRIST, :]
+    rw = xy[..., IDX_RWRIST, :]
+    lsh = xy[..., 5, :]
+    rsh = xy[..., 6, :]
+    chest = 0.5 * (lsh + rsh)
+    brow_mid = 0.5 * (xy[..., 55 + 19, :] + xy[..., 55 + 24, :])
+    extra_anc = torch.cat(
+        [
+            lw - brow_mid,
+            rw - brow_mid,
+            lw - chest,
+            rw - chest,
+            lw - lsh,
+            rw - rsh,
+            lh[..., 8, :] - rh[..., 8, :],  # index-tip to index-tip
+            lh[..., 4, :] - rh[..., 4, :],  # thumb-tip to thumb-tip
+        ],
+        dim=-1,
+    )  # 16 dims
+    contact_d = torch.stack(
+        [
+            torch.linalg.norm(lw - brow_mid, dim=-1),
+            torch.linalg.norm(rw - brow_mid, dim=-1),
+            torch.linalg.norm(lh[..., 8, :] - rh[..., 8, :], dim=-1),
+            torch.linalg.norm(lh[..., 9, :] - rh[..., 9, :], dim=-1),  # palm-to-palm distance
+        ],
+        dim=-1,
+    )  # 4 dims
+
+    # 2nd-order acceleration on elbows, wrists, and index/thumb tips (20 dims)
+    key_joints = torch.cat(
+        [
+            xy[..., [7, 8, 9, 10], :],  # elbows + wrists (4)
+            lh[..., [4, 8, 12], :],     # left thumb/index/middle tips (3)
+            rh[..., [4, 8, 12], :],     # right thumb/index/middle tips (3)
+        ],
+        dim=-2,
+    ).reshape(*xy.shape[:2], 20)
+    acc = torch.zeros_like(key_joints)
+    if key_joints.shape[1] >= 3:
+        acc[:, 1:-1] = (key_joints[:, 2:] - 2.0 * key_joints[:, 1:-1] + key_joints[:, :-2]).clamp(-2.0, 2.0)
+
+    return torch.cat([base, lh_n, rh_n, lh_b, rh_b, extra_anc, contact_d, acc], dim=-1)  # 532 + 160 = 692 dims
+
+
+class _ConformerBlock(nn.Module):
+    """Lightweight temporal Conformer block: MHSA + Depthwise Separable Conv (k=7) + FFN."""
+
+    def __init__(self, dim: int, nhead: int = 8, kernel_size: int = 7, dropout: float = 0.2) -> None:
+        super().__init__()
+        self.norm_ff1 = nn.LayerNorm(dim)
+        self.ff1 = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim * 2, dim),
+            nn.Dropout(dropout),
+        )
+        self.norm_attn = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, nhead, dropout=dropout, batch_first=True)
+        self.drop_attn = nn.Dropout(dropout)
+
+        self.norm_conv = nn.LayerNorm(dim)
+        self.pw1 = nn.Conv1d(dim, dim * 2, kernel_size=1)
+        self.dw = nn.Conv1d(dim, dim, kernel_size=kernel_size, padding=kernel_size // 2, groups=dim)
+        self.bn = nn.GroupNorm(8, dim)
+        self.pw2 = nn.Conv1d(dim, dim, kernel_size=1)
+        self.drop_conv = nn.Dropout(dropout)
+
+        self.norm_ff2 = nn.LayerNorm(dim)
+        self.ff2 = nn.Sequential(
+            nn.Linear(dim, dim * 2),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+            nn.Linear(dim * 2, dim),
+            nn.Dropout(dropout),
+        )
+        self.final_norm = nn.LayerNorm(dim)
+
+    def forward(self, x: torch.Tensor, key_padding_mask: torch.Tensor | None = None) -> torch.Tensor:
+        x = x + 0.5 * self.ff1(self.norm_ff1(x))
+        q = self.norm_attn(x)
+        a_out, _ = self.attn(q, q, q, key_padding_mask=key_padding_mask, need_weights=False)
+        x = x + self.drop_attn(a_out)
+
+        c = self.norm_conv(x).transpose(1, 2)
+        c = F.glu(self.pw1(c), dim=1)
+        c = F.silu(self.bn(self.dw(c)))
+        c = self.drop_conv(self.pw2(c)).transpose(1, 2)
+        if key_padding_mask is not None:
+            c = c.masked_fill(key_padding_mask.unsqueeze(-1), 0.0)
+        x = x + c
+
+        x = x + 0.5 * self.ff2(self.norm_ff2(x))
+        return self.final_norm(x)
+
+
+class ASLCitizenSignRecognizerV4(nn.Module):
+    """High-accuracy Scale-Invariant Stokoe V4 + Multi-Scale Conformer + Cosine Head Sign Recognizer."""
+
+    def __init__(
+        self,
+        num_classes: int,
+        *,
+        hidden_dim: int = 512,
+        num_layers: int = 4,
+        dropout: float = 0.25,
+        cosine_scale: float = 22.0,
+    ) -> None:
+        super().__init__()
+        self.num_classes = num_classes
+        self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
+        self.in_norm = nn.LayerNorm(692)
+        self.stem_k3 = nn.Conv1d(692, hidden_dim // 2, kernel_size=3, padding=1)
+        self.stem_k5 = nn.Conv1d(692, hidden_dim // 2, kernel_size=5, padding=2)
+        self.stem_norm = nn.LayerNorm(hidden_dim)
+        self.pos_emb = nn.Parameter(torch.randn(1, 96, hidden_dim) * 0.02)
+
+        self.blocks = nn.ModuleList(
+            [_ConformerBlock(hidden_dim, nhead=8, kernel_size=7, dropout=dropout) for _ in range(num_layers)]
+        )
+        # 4-head attentive pooling (captures onset, peak hold, movement, and offset phases!)
+        self.attn_pool = nn.Linear(hidden_dim, 4)
+        self.proj = nn.Sequential(
+            nn.LayerNorm(hidden_dim * 4),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 4, hidden_dim),
+            nn.GELU(),
+            nn.LayerNorm(hidden_dim),
+            nn.Dropout(dropout),
+        )
+        self.head = nn.Linear(hidden_dim, num_classes)
+
+    def forward(self, xy: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        # Always compute geometric divisions/norms in FP32 so BF16 autocast never produces NaN gradients
+        with torch.amp.autocast("cuda", enabled=False):
+            feats = canonical_to_stokoe_v4_features(xy.float())  # [B, T, 692]
+        feats = self.in_norm(feats.to(self.in_norm.weight.dtype))
+        ft = feats.transpose(1, 2)
+        h = torch.cat([self.stem_k3(ft), self.stem_k5(ft)], dim=1).transpose(1, 2)
+        t_len = h.shape[1]
+        h = self.stem_norm(h + self.pos_emb[:, :t_len, :])
+
+        key_pad = (~mask) if mask is not None else None
+        for blk in self.blocks:
+            h = blk(h, key_padding_mask=key_pad)
+
+        attn_logits = self.attn_pool(h)  # [B, T, 4]
+        if mask is not None:
+            attn_logits = attn_logits.masked_fill(~mask.unsqueeze(-1), -1e9)
+        w = torch.softmax(attn_logits, dim=1)  # [B, T, 4]
+        pooled = torch.cat([(h * w[..., k : k + 1]).sum(dim=1) for k in range(4)], dim=-1)
+        return self.head(self.proj(pooled))
+
+
+class _DilatedSEResBlock(nn.Module):
+    """Multi-scale dilated 1D ResNet block with Squeeze-and-Excitation channel gating (ZERO attention)."""
+
+    def __init__(self, channels: int, dilation: int = 1, dropout: float = 0.20) -> None:
+        super().__init__()
+        self.norm1 = nn.GroupNorm(8, channels)
+        self.conv1 = nn.Conv1d(channels, channels, kernel_size=3, padding=dilation, dilation=dilation)
+        self.norm2 = nn.GroupNorm(8, channels)
+        self.drop = nn.Dropout(dropout)
+        self.conv2 = nn.Conv1d(channels, channels, kernel_size=3, padding=dilation, dilation=dilation)
+        self.se = nn.Sequential(
+            nn.Linear(channels, channels // 4),
+            nn.SiLU(),
+            nn.Linear(channels // 4, channels),
+            nn.Sigmoid(),
+        )
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        h = self.conv1(F.silu(self.norm1(x)))
+        h = self.conv2(self.drop(F.silu(self.norm2(h))))
+        if mask is not None:
+            m = mask.unsqueeze(1).float()
+            h = h * m
+            pooled = h.sum(dim=-1) / m.sum(dim=-1).clamp_min(1.0)
+        else:
+            pooled = h.mean(dim=-1)
+        scale = self.se(pooled).unsqueeze(-1)
+        out = x + h * scale
+        if mask is not None:
+            out = out * mask.unsqueeze(1).float()
+        return out
+
+
+class ASLCitizenSignRecognizerV4ResNet(nn.Module):
+    """Architecturally independent Multi-Scale Dilated SE-ResNet (ZERO attention/Conformer) over 692-dim Stokoe V4.
+
+    Designed as a strictly independent `eval_judge` counterpart to the Conformer `rl_reward` recognizer,
+    sharing zero signers, zero training splits, and zero neural backbone layers.
+    """
+
+    def __init__(self, num_classes: int, *, hidden_dim: int = 512, dropout: float = 0.25) -> None:
+        super().__init__()
+        self.num_classes = num_classes
+        self.hidden_dim = hidden_dim
+        self.in_norm = nn.LayerNorm(692)
+        self.stem_k3 = nn.Conv1d(692, hidden_dim // 2, kernel_size=3, padding=1)
+        self.stem_k7 = nn.Conv1d(692, hidden_dim // 2, kernel_size=7, padding=3)
+        self.blocks = nn.ModuleList(
+            [
+                _DilatedSEResBlock(hidden_dim, dilation=d, dropout=dropout)
+                for d in (1, 2, 4, 8, 1, 2, 4)
+            ]
+        )
+        self.final_norm = nn.GroupNorm(8, hidden_dim)
+        # Concatenate masked Mean + masked Max + masked Std pooling (3 * hidden_dim, zero attention!)
+        self.proj = nn.Sequential(
+            nn.LayerNorm(hidden_dim * 3),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 3, hidden_dim),
+            nn.SiLU(),
+            nn.LayerNorm(hidden_dim),
+            nn.Dropout(dropout),
+        )
+        self.head = nn.Linear(hidden_dim, num_classes)
+
+    def forward(self, xy: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        with torch.amp.autocast("cuda", enabled=False):
+            feats = canonical_to_stokoe_v4_features(xy.float())  # [B, T, 692]
+        feats = self.in_norm(feats.to(self.in_norm.weight.dtype))
+        ft = feats.transpose(1, 2)
+        h = torch.cat([self.stem_k3(ft), self.stem_k7(ft)], dim=1)
+        if mask is not None:
+            h = h * mask.unsqueeze(1).float()
+        for blk in self.blocks:
+            h = blk(h, mask=mask)
+        h = F.silu(self.final_norm(h))  # [B, H, T]
+
+        if mask is not None:
+            m = mask.unsqueeze(1).float()
+            denom = m.sum(dim=-1).clamp_min(1.0)
+            p_mean = (h * m).sum(dim=-1) / denom
+            p_var = (((h - p_mean.unsqueeze(-1)) ** 2) * m).sum(dim=-1) / denom
+            p_std = torch.sqrt(p_var.clamp_min(1e-5))
+            p_max = h.masked_fill(~mask.unsqueeze(1), -1e4).max(dim=-1).values
+        else:
+            p_mean = h.mean(dim=-1)
+            p_std = h.std(dim=-1, unbiased=False)
+            p_max = h.max(dim=-1).values
+        return self.head(self.proj(torch.cat([p_mean, p_max, p_std], dim=-1)))
+
+
 def load_recognizer_checkpoint(ckpt_path: str | Path, device: torch.device | str = "cpu") -> tuple[nn.Module, list[str], dict[str, Any]]:
-    """Load v1, v2, or v3 recognizer checkpoint cleanly."""
+    """Load v1, v2, v3, v4 (Conformer), or v4_resnet (Dilated SE-ResNet) recognizer checkpoint cleanly."""
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     vocab: list[str] = ckpt["vocab"]
     arch = ckpt.get("arch", "v1")
-    hdim = int(ckpt.get("hidden_dim", 512 if arch == "v3" else (384 if arch == "v2" else 256)))
-    if arch == "v3":
-        model: nn.Module = ASLCitizenSignRecognizerV3(num_classes=len(vocab), hidden_dim=hdim).to(device).eval()
+    hdim = int(ckpt.get("hidden_dim", 512 if arch in ("v3", "v4", "v4_resnet") else (384 if arch == "v2" else 256)))
+    if arch == "v4_resnet":
+        model: nn.Module = ASLCitizenSignRecognizerV4ResNet(num_classes=len(vocab), hidden_dim=hdim).to(device).eval()
+    elif arch == "v4":
+        nlayers = int(ckpt.get("num_layers", 4))
+        model = ASLCitizenSignRecognizerV4(num_classes=len(vocab), hidden_dim=hdim, num_layers=nlayers).to(device).eval()
+    elif arch == "v3":
+        model = ASLCitizenSignRecognizerV3(num_classes=len(vocab), hidden_dim=hdim).to(device).eval()
     elif arch == "v2":
         use_cosine = bool(ckpt.get("use_cosine", "weight" in ckpt["state_dict"]))
         model = ASLCitizenSignRecognizerV2(

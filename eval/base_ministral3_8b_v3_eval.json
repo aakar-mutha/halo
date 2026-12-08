@@ -1,0 +1,152 @@
+{
+  "schema": "asl_puppet.multicorpus_intelligibility.v3",
+  "model": "mistralai/Ministral-3-8B-Instruct-2512-BF16",
+  "seed": 42,
+  "backend": "vllm",
+  "tokenizer": "tokenizer/fsq_v8_handsharp/fsq_tokenizer.pt",
+  "decoding": {
+    "fluent_temp": 0.8,
+    "fluent_rep_penalty": 1.06,
+    "iso_temp": 0.25,
+    "reverse_mcq_temp": 0.0
+  },
+  "headline_multicorpus_v3": 0.0,
+  "fluent_how2sign_test_v2": {
+    "n_sentences": 128,
+    "decodable_rate": 0.0,
+    "mean_pred_steps": 0.0,
+    "matcher_v3_eval_judge": {
+      "raw_len_matched_r1": 0.0,
+      "raw_random_r1": 0.0,
+      "penalized_len_matched_r1": 0.0,
+      "normalized_fluent_score": 0.0,
+      "human_val_r1_anchor": 0.2338,
+      "mean_dur_pen": 0.0,
+      "mean_duration_ratio": 0.0,
+      "mean_sim": 0.0,
+      "n_evaluated": 128
+    },
+    "matcher_v3_rl_reward": {
+      "raw_len_matched_r1": 0.0,
+      "raw_random_r1": 0.0,
+      "penalized_len_matched_r1": 0.0,
+      "normalized_fluent_score": 0.0,
+      "human_val_r1_anchor": 0.3084,
+      "mean_dur_pen": 0.0,
+      "mean_duration_ratio": 0.0,
+      "mean_sim": 0.0,
+      "n_evaluated": 128
+    },
+    "reward_vs_judge_gap": 0.0,
+    "permutation_audit": {
+      "n": 0.0,
+      "raw_r1": 0.0,
+      "centered_r1": 0.0,
+      "vel_r1": 0.0,
+      "centered_matched": 1.0,
+      "centered_random": 1.0
+    }
+  },
+  "fluent_openasl_test_unseen": {
+    "n_sentences": 128,
+    "decodable_rate": 0.0,
+    "mean_pred_steps": 0.0,
+    "matcher_v3_eval_judge": {
+      "raw_len_matched_r1": 0.0,
+      "raw_random_r1": 0.0,
+      "penalized_len_matched_r1": 0.0,
+      "normalized_fluent_score": 0.0,
+      "human_val_r1_anchor": 0.5781,
+      "mean_dur_pen": 0.0,
+      "mean_duration_ratio": 0.0,
+      "mean_sim": 0.0,
+      "n_evaluated": 128
+    },
+    "matcher_v3_rl_reward": {
+      "raw_len_matched_r1": 0.0,
+      "raw_random_r1": 0.0,
+      "penalized_len_matched_r1": 0.0,
+      "normalized_fluent_score": 0.0,
+      "human_val_r1_anchor": 0.6133,
+      "mean_dur_pen": 0.0,
+      "mean_duration_ratio": 0.0,
+      "mean_sim": 0.0,
+      "n_evaluated": 128
+    },
+    "reward_vs_judge_gap": 0.0,
+    "permutation_audit": {
+      "n": 0.0,
+      "raw_r1": 0.0,
+      "centered_r1": 0.0,
+      "vel_r1": 0.0,
+      "centered_matched": 1.0,
+      "centered_random": 1.0
+    }
+  },
+  "isolated_asl_citizen_val_rtmpose": {
+    "eval_judge_resnet_v4": {
+      "n_evaluated": 150,
+      "decodable_rate": 0.0,
+      "recognizer_top1": 0.0,
+      "recognizer_top5": 0.0,
+      "recognizer_top10": 0.0
+    },
+    "rl_reward_conformer_v4": {
+      "n_evaluated": 150,
+      "decodable_rate": 0.0,
+      "recognizer_top1": 0.0,
+      "recognizer_top5": 0.0,
+      "recognizer_top10": 0.0
+    },
+    "plan_adherence": 0.0,
+    "perm_centered_r1": 0.0
+  },
+  "isolated_wlasl2000_val": {
+    "eval_judge_resnet_v4": {
+      "n_evaluated": 96,
+      "decodable_rate": 0.0,
+      "recognizer_top1": 0.0,
+      "recognizer_top5": 0.0,
+      "recognizer_top10": 0.0
+    },
+    "rl_reward_conformer_v4": {
+      "n_evaluated": 90,
+      "decodable_rate": 0.0,
+      "recognizer_top1": 0.0,
+      "recognizer_top5": 0.0,
+      "recognizer_top10": 0.0
+    },
+    "plan_adherence": 0.0,
+    "perm_centered_r1": 0.0
+  },
+  "reverse_isolated_citizen_val": {
+    "n_clips": 120,
+    "top1_exact_match": 0.0,
+    "top1_ci95": [
+      0.0,
+      0.0
+    ]
+  },
+  "reverse_continuous_sentences": {
+    "how2sign_test_v2": {
+      "n": 64,
+      "non_empty_rate": 1.0,
+      "mean_sem_cosine": -0.0413,
+      "content_word_f1": 0.0075,
+      "ret32_r1": 0.0156,
+      "ret32_r5": 0.1719
+    },
+    "openasl_test_unseen": {
+      "n": 64,
+      "non_empty_rate": 1.0,
+      "mean_sem_cosine": -0.0314,
+      "content_word_f1": 0.0035,
+      "ret32_r1": 0.0312,
+      "ret32_r5": 0.125
+    }
+  },
+  "general_capability_mcq_acc": 0.9,
+  "gen_sec": 242.1,
+  "total_sec": 270.2,
+  "modal_elapsed_sec": 284.1
+}

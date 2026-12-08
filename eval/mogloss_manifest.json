@@ -1,0 +1,117 @@
+{
+  "openasl": {
+    "tars": 19,
+    "seen": 93940,
+    "kept": 87991,
+    "splits": {
+      "train": 86395,
+      "test_unseen": 278,
+      "val": 737,
+      "test": 581
+    },
+    "rejects": {
+      "too_short_raw": 157,
+      "h2s_eval_overlap": 412,
+      "person_swap_jump": 3734,
+      "too_long": 610,
+      "low_hand_valid": 734,
+      "coord_outlier": 271,
+      "bad_head_geometry": 62,
+      "low_face_valid": 126
+    }
+  },
+  "youtube_asl": {
+    "tars": 19,
+    "seen": 232111,
+    "kept": 224827,
+    "splits": {
+      "train": 221190,
+      "val": 559,
+      "test": 3078
+    },
+    "rejects": {
+      "too_short_raw": 18,
+      "h2s_eval_overlap": 903,
+      "person_swap_jump": 4501,
+      "low_hand_valid": 1349,
+      "coord_outlier": 330,
+      "low_face_valid": 129,
+      "bad_head_geometry": 72
+    }
+  },
+  "wlasl2000_annotation_cut": {
+    "tars": 2,
+    "seen": 21079,
+    "kept": 21078,
+    "splits": {
+      "test": 2878,
+      "val": 3914,
+      "train": 14286
+    },
+    "rejects": {
+      "low_hand_valid": 1,
+      "too_short_raw": 3
+    }
+  },
+  "asl_signbank": {
+    "tars": 1,
+    "seen": 2836,
+    "kept": 2815,
+    "splits": {
+      "train": 2815
+    },
+    "rejects": {
+      "low_hand_valid": 20,
+      "person_swap_jump": 1
+    }
+  },
+  "asl_citizen": {
+    "tars": 6,
+    "seen": 83378,
+    "kept": 83213,
+    "splits": {
+      "train": 40020,
+      "val": 10296,
+      "test": 32897
+    },
+    "rejects": {
+      "low_hand_valid": 110,
+      "too_long": 54,
+      "low_face_valid": 1,
+      "too_short_raw": 3
+    }
+  },
+  "youtube_sl25_ase": {
+    "tars": 7,
+    "seen": 83131,
+    "kept": 74473,
+    "splits": {
+      "train": 74473
+    },
+    "rejects": {
+      "too_short_raw": 50,
+      "person_swap_jump": 5644,
+      "low_hand_valid": 2229,
+      "h2s_eval_overlap": 449,
+      "bad_head_geometry": 80,
+      "coord_outlier": 181,
+      "low_face_valid": 75
+    }
+  },
+  "asl_stem_wiki": {
+    "tars": 25,
+    "seen": 63543,
+    "kept": 58560,
+    "splits": {
+      "val": 387,
+      "train": 54205,
+      "test": 3968
+    },
+    "rejects": {
+      "too_long": 4785,
+      "low_hand_valid": 194,
+      "too_short_raw": 9,
+      "h2s_eval_overlap": 4
+    }
+  }
+}

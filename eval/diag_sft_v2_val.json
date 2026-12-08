@@ -1,0 +1,412 @@
+{
+  "model_path": "/mnt/halo/checkpoints/sft-v2-ministral3-8b-asl-interleaved",
+  "elapsed_sec": 181.7,
+  "real_human_anchor_64": {
+    "raw_len_matched_r1": 0.1562,
+    "raw_random_r1": 0.1719,
+    "penalized_len_matched_r1": 0.1562,
+    "normalized_fluent_score": 0.9815,
+    "human_val_r1_anchor": 0.1586,
+    "mean_dur_pen": 0.9975,
+    "mean_duration_ratio": 1.0293,
+    "mean_sim": 0.296,
+    "per_item_pen_hits": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      1.0,
+      0.0
+    ],
+    "n_evaluated": 64
+  },
+  "fluent_sweep": [
+    {
+      "label": "fluent_t0.4_default",
+      "decodable": 1.0,
+      "closed_tag_rate": 0.0,
+      "mean_T": 229.5,
+      "mean_vel": 0.00148,
+      "frozen_frac": 0.9502,
+      "raw_len_r1": 0.0312,
+      "raw_rand_r1": 0.0312,
+      "pen_len_r1": 0.0188,
+      "norm_fluent": 0.0,
+      "dur_ratio": 2.7314,
+      "dur_pen": 0.7885,
+      "mean_sim": -0.006,
+      "sample0": "<gloss> NEXT CLIP TOPIC WIND CHILL WIND CHILL FACTORS </gloss>\n<nmm> topic:brow-raise </nmm>\n<motion> q3m3W4P5k5K q3m2V0N3h5S u3t3W1H4j5b G3t3W3P3i5O u3m3W0G4k5f G3m3W3P3i6K u3m3W0G4k5u K3m3W3P3i5z u3m3W0G4k5b K3m3W3P3i5O G3m3W0G4k5f u3m3W3P3i5u K3m3W0G4k5K q3m3W3P3i5y K3m3W0G4k5O u3m3W3P3i5f K3m3W0G4k5O q3m3W3P3i5f K3m3W0G4k5O u3m3W3P3i5f K3m3W0G4k5K q3m3W3",
+      "sample1": "<gloss> WITH YOUR SERRANO ALSO WANT THEM BE BRIGHT GREEN JUST LOOK AROUND MAKE SURE NO HOLE OR BRUISE </gloss>\n<nmm> neg:headshake </nmm>\n<motion> u2p6H6r3A6H u1x6G5k3y5A v1x6H5r3z5A u1x6H6y3A5v u1x6H5k3y6v u1x6H5r3A6P u1x6H5r3y5w u1x6H6y3A5v u1x6H5k3y5z u1x6H5r3z5w u1x6H5r3A5v u1x6H6y3y5v u1x6H5k3A5P u1x6H5r3y5w u1x6H6y3A6L u1x6H5k3y5z u1x6H5r3A5v u1x6H6y3y"
+    },
+    {
+      "label": "fluent_t0.75",
+      "decodable": 1.0,
+      "closed_tag_rate": 0.1406,
+      "mean_T": 205.0,
+      "mean_vel": 0.00438,
+      "frozen_frac": 0.7807,
+      "raw_len_r1": 0.1094,
+      "raw_rand_r1": 0.0625,
+      "pen_len_r1": 0.1016,
+      "norm_fluent": 0.5527,
+      "dur_ratio": 2.1357,
+      "dur_pen": 0.8611,
+      "mean_sim": 0.0356,
+      "sample0": "<gloss> NEXT CLIP TOPIC WIND CHILL WIND CHILL FACTORS </gloss>\n<nmm> topic:brow-raise </nmm>\n<motion> q3L3f7b6V6q S1E6b4r2G6a I2E5l5x4T6K t4p4g7E3M5m s3i5d6i2V5S H3i5d5o3U6j G2p5d5w3V5C r2p5e6D2V5z r2i5e5p2V4y q3i4e6w3U5z u1E5e3q4G4z r2E3f2R2r3i v2x5g1K3r5w q3D3m4K0x5P L3L4f3D0y4l w3p5m5L2A4w r3E4I3p0q4A q0G1p0G4R4B L1g2a0P3V6D P1u5h0G4R3N u1u6i0V4U6y H1u6i0",
+      "sample1": "<gloss> WITH YOUR SERRANO ALSO WANT THEM BE BRIGHT GREEN JUST LOOK AROUND MAKE SURE NO HOLE OR BRUISE </gloss>\n<nmm> neg:headshake </nmm>\n<motion> u2p6H6r3A6H y0x6l5k5L4s M0n5m3y4K6r J2n4u3G5z2H x1u4u3G5E6v x1n5u3z5y6r J1n5u3G5F3H s1n4B3z4y5H t1n5B4G4r3z r1n4u3y5z4G s1n3u4G5y5L w1n3u3z5y3v s1n4u3G4z5G r1n4u4G4y5L s1n4u3z4y4L s1n4u4G4y4P r1n4u3y5z5H s1n4u3G5y"
+    },
+    {
+      "label": "fluent_t0.80_rep1.08",
+      "decodable": 1.0,
+      "closed_tag_rate": 0.75,
+      "mean_T": 146.1,
+      "mean_vel": 0.01474,
+      "frozen_frac": 0.2742,
+      "raw_len_r1": 0.0938,
+      "raw_rand_r1": 0.0938,
+      "pen_len_r1": 0.0938,
+      "norm_fluent": 0.4908,
+      "dur_ratio": 1.4604,
+      "dur_pen": 0.9537,
+      "mean_sim": 0.1906,
+      "sample0": "<gloss> NEXT CLIP TOPIC WIND CHILL WIND CHILL FACTORS </gloss>\n<nmm> neg:headshake, topic:brow-raise </nmm>\n<motion> u1t4O2F4c6L e2u4I0w0i5l G2B4P0x3j4g I1H5I4G0p5q b1H4B0D3m5M r2O3B0E0j2o v3N6n7r4y0o g3L5k5i2W0p A2N6p6a3T1V f3u6E2r1S0p k5f5z3W2J0F f3f3s5A2R6R T3f4t5I3D7h P3e5A5l3K7Q K3f5A5B3R5m u3f4m5m3E6y L3f4m5H4L7H q3f5m5I3L7P M3f5t5m4S5k H3e4t5H4T6v r3e",
+      "sample1": "<gloss> WITH YOUR SERRANO ALSO WANT THEM BE BRIGHT GREEN JUST LOOK AROUND MAKE SURE NO HOLE OR BRUISE </gloss>\n<nmm> neg:headshake </nmm>\n<motion> u2p6H4r3A6H y0x6l3y3t4z q0G5m3y4A5K K1N4u3j3A4v r1w6B7D3s6P w2o7r5o2H6l M4V3u1k5f6R s5E4B6l6y3U L1h7F4p2T0j Q4L4r1q2c1j R2S3i0W1a0y p3U4i0O1C3v l3T4i0T1R0C B3T4i0U4S0z x2T4b0O2F2L N2T4e0V1k4g w2U4d0O0E0P N2U4d0V1z"
+    },
+    {
+      "label": "fluent_t0.85_freq0.35",
+      "decodable": 1.0,
+      "closed_tag_rate": 0.9062,
+      "mean_T": 118.2,
+      "mean_vel": 0.02164,
+      "frozen_frac": 0.0792,
+      "raw_len_r1": 0.0469,
+      "raw_rand_r1": 0.0469,
+      "pen_len_r1": 0.0469,
+      "norm_fluent": 0.1227,
+      "dur_ratio": 1.1544,
+      "dur_pen": 0.9848,
+      "mean_sim": 0.2008,
+      "sample0": "<gloss> NEXT CLIP TOPIC WIND CHILL WIND CHILL FACTORS </gloss>\n<nmm> topic:brow-raise </nmm>\n<motion> q3L3f7b6V5q e1E6b4r2G2H I2x5l5x4T6b a4p4g7h7M1e s0c7t2L2V4s x3i5M5R3H6c c6p1W7k6b1I b0j3B4D4y6s t2x5f3F1m4J b3D7k4r1A7s x1E5e3q4G1I d2E3f2R7z3h s2w6g5K3F5w q0A7j1N0N5P e0n7v0O0P0D u2u5i0U2N0g v1S6a5N5L2A z4L7p6G4t4B k1K7P5G3F0U P1x6y4T6Q3F A6i2h7v2J6o T7w5a7",
+      "sample1": "<gloss> WITH YOUR SERRANO ALSO WANT THEM BE BRIGHT GREEN JUST LOOK AROUND MAKE SURE NO HOLE OR BRUISE </gloss>\n<nmm> neg:headshake </nmm>\n<motion> u2p5k4w3q6H y2x6l3D0r4s M3M5m5k4I6A w2F4u3j3A7z Q1G6B5l2H6x w2F5u3i5H7Q M2F6u4k1O7w s1G4B1i6A5U L1F6B4p2G3j r0y7r1v1P5P r2N7k5i1P0L c3M7s3h1V3U s0z6P0K4R2T g0t7l0T6S0p k0A7w0O2W2F A0t7x0V3W4x f0t7x0V3W0p k0A7q0V1W"
+    },
+    {
+      "label": "fluent_t0.95_rep1.12",
+      "decodable": 1.0,
+      "closed_tag_rate": 0.9375,
+      "mean_T": 123.6,
+      "mean_vel": 0.02377,
+      "frozen_frac": 0.0342,
+      "raw_len_r1": 0.0469,
+      "raw_rand_r1": 0.0938,
+      "pen_len_r1": 0.0469,
+      "norm_fluent": 0.1227,
+      "dur_ratio": 1.1841,
+      "dur_pen": 0.9825,
+      "mean_sim": 0.1993,
+      "sample0": "<gloss> NEXT CLIP TOPIC WIND CHILL AND WIND CHILL FACTORS </gloss>\n<nmm> neg:headshake, topic:brow-raise </nmm>\n<motion> Q6V3q1g2J4o T7P3p1B3U0H y4T6v3D0w4j M3v5E4x2r2A w2K4m3G3i2d x3a6L5L2H0N l3o7Q5k2y3l p4C6z4M1O0R B5S6x6D6R0e J4U6r4u2G3T N4U4t4B5c1m O2N3u0N1y5y S3T7i3G1F3f R6T4i6s6G2x U3C7l4E3r5z V2p4M1h1n6j T2C4I4o3A4k P2O4d0j5N5g Q3V4k3d5z3c U4W3I0i6a4k",
+      "sample1": "<gloss> WITH YOUR SERRANO ALSO WANT THEM BE BRIGHT GREEN AND JUST LOOK AROUND MAKE SURE NO HOLE OR BRUISE </gloss>\n<nmm> neg:headshake </nmm>\n<motion> s4m2w3P5l6q t4f0V4z7b3y d5g0W1u6d2f c3E4I6T5v3R d3o6F6j3H4M c0G7r4p3G2K d4K5i2x0t2N g6D6l3y1k6Q h6E6r1C2e6U M5E6k2E0h2R g6S3c7x6K5B w4M5u7A7z1F v2F3u7U7x3l k0w6B5p5J0U T0p6I5S4F0E C0L5H4C7J0E y0D5u7L7w5Q q0p5B"
+    }
+  ],
+  "interleaved_sweep": [
+    {
+      "label": "interleaved_t0.4",
+      "decodable": 1.0,
+      "closed_tag_rate": 0.1719,
+      "mean_T": 115.4,
+      "mean_vel": 0.02422,
+      "frozen_frac": 0.116,
+      "raw_len_r1": 0.0469,
+      "raw_rand_r1": 0.0625,
+      "pen_len_r1": 0.0469,
+      "norm_fluent": 0.1227,
+      "dur_ratio": 1.3865,
+      "dur_pen": 0.8788,
+      "mean_sim": 0.0864,
+      "sample0": "<asl_program>\n  <nmm_span start=\"0\" end=\"2\" type=\"topic:brow-raise\" />\n  <sign idx=\"0\" gloss=\"NEXT\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"1\" gloss=\"CLIP\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"2\" gloss=\"WE\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"3\" gloss=\"TALK\" t",
+      "sample1": "<asl_program>\n  <nmm_span start=\"6\" end=\"10\" type=\"neg:headshake\" />\n  <sign idx=\"0\" gloss=\"YOUR\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"1\" gloss=\"SERRANO\" type=\"FS\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"2\" gloss=\"WITH\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"3\" gloss=\"YOU\" ",
+      "program_valid_rate": 1.0
+    },
+    {
+      "label": "interleaved_t0.75_rep1.05",
+      "decodable": 1.0,
+      "closed_tag_rate": 0.1719,
+      "mean_T": 116.3,
+      "mean_vel": 0.02543,
+      "frozen_frac": 0.0897,
+      "raw_len_r1": 0.0312,
+      "raw_rand_r1": 0.0469,
+      "pen_len_r1": 0.0312,
+      "norm_fluent": 0.0,
+      "dur_ratio": 1.4108,
+      "dur_pen": 0.8808,
+      "mean_sim": 0.0704,
+      "sample0": "<asl_program>\n  <nmm_span start=\"0\" end=\"2\" type=\"topic:brow-raise\" />\n  <sign idx=\"0\" gloss=\"NEXT\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"1\" gloss=\"CLIP\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"2\" gloss=\"WE\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"3\" gloss=\"TALK\" t",
+      "sample1": "<asl_program>\n  <nmm_span start=\"6\" end=\"10\" type=\"neg:headshake\" />\n  <sign idx=\"0\" gloss=\"YOUR\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"1\" gloss=\"SERRANO\" type=\"FS\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"2\" gloss=\"WITH\" type=\"LEX\" space=\"neutral\" dur=\"1.00\" intensity=\"1.00\" />\n  <sign idx=\"3\" gloss=\"YOU\" ",
+      "program_valid_rate": 1.0
+    }
+  ],
+  "reverse_diag": {
+    "rev_t0.0": {
+      "top1": 0.025,
+      "plan_acc": 0.57,
+      "samples": [
+        {
+          "true": "PRINCE",
+          "pred": "BAG",
+          "ok": 0,
+          "raw": "<gloss> BAG </gloss>\n<plan> hands:R hs:5-open loc:neutral mov:circle palm:out </plan>"
+        },
+        {
+          "true": "WASHFACE",
+          "pred": "WASHFACE",
+          "ok": 1,
+          "raw": "<gloss> WASHFACE </gloss>\n<plan> hands:2H-sym hs:O-pinch loc:shoulder-R mov:circle palm:out </plan>"
+        },
+        {
+          "true": "COMPLEX",
+          "pred": "DROWN",
+          "ok": 0,
+          "raw": "<gloss> DROWN </gloss>\n<plan> hands:2H-sym hs:B-flat loc:shoulder-R mov:circle palm:side </plan>"
+        },
+        {
+          "true": "AUTISM",
+          "pred": "HOLDTOGETHER",
+          "ok": 0,
+          "raw": "<gloss> HOLDTOGETHER </gloss>\n<plan> hands:2H-sym hs:L-open loc:neutral mov:shake palm:out </plan>"
+        },
+        {
+          "true": "FREEWAY",
+          "pred": "FILLOUT",
+          "ok": 0,
+          "raw": "<gloss> FILLOUT </gloss>\n<plan> hands:2H-sym hs:F-ok loc:chest mov:circle palm:out </plan>"
+        },
+        {
+          "true": "YOU",
+          "pred": "BOWLING",
+          "ok": 0,
+          "raw": "<gloss> BOWLING </gloss>\n<plan> hands:L hs:5-open loc:neutral mov:circle palm:out </plan>"
+        },
+        {
+          "true": "VALIDATE",
+          "pred": "LIST",
+          "ok": 0,
+          "raw": "<gloss> LIST </gloss>\n<plan> hands:2H-sym hs:B-flat loc:neutral mov:tap palm:side </plan>"
+        },
+        {
+          "true": "HAPPEN",
+          "pred": "POSSIBLE",
+          "ok": 0,
+          "raw": "<gloss> POSSIBLE </gloss>\n<plan> hands:2H-sym hs:O-pinch loc:shoulder-R mov:down palm:in </plan>"
+        },
+        {
+          "true": "DRUNK",
+          "pred": "FRENCHFRIES",
+          "ok": 0,
+          "raw": "<gloss> FRENCHFRIES </gloss>\n<plan> hands:R hs:F-ok loc:shoulder-R mov:tap palm:in </plan>"
+        },
+        {
+          "true": "OWE",
+          "pred": "FOLLOW",
+          "ok": 0,
+          "raw": "<gloss> FOLLOW </gloss>\n<plan> hands:2H-sym hs:B-flat loc:neutral mov:tap palm:out </plan>"
+        },
+        {
+          "true": "CHEEK",
+          "pred": "HANDSOME",
+          "ok": 0,
+          "raw": "<gloss> HANDSOME </gloss>\n<plan> hands:R hs:H-pair loc:chest mov:down palm:out </plan>"
+        },
+        {
+          "true": "WINE",
+          "pred": "WEWILLSEE",
+          "ok": 0,
+          "raw": "<gloss> WEWILLSEE </gloss>\n<plan> hands:R hs:V-two loc:shoulder-R mov:down palm:out </plan>"
+        }
+      ]
+    },
+    "rev_t0.4": {
+      "top1": 0.05,
+      "plan_acc": 0.52,
+      "samples": [
+        {
+          "true": "PRINCE",
+          "pred": "BLOUSE",
+          "ok": 0,
+          "raw": "<gloss> BLOUSE </gloss>\n<plan> hands:R hs:B-flat loc:neutral mov:circle palm:out </plan>"
+        },
+        {
+          "true": "WASHFACE",
+          "pred": "WASHFACE",
+          "ok": 1,
+          "raw": "<gloss> WASHFACE </gloss>\n<plan> hands:2H-sym hs:O-pinch loc:shoulder-R mov:circle palm:out </plan>"
+        },
+        {
+          "true": "COMPLEX",
+          "pred": "CHAMP",
+          "ok": 0,
+          "raw": "<gloss> CHAMP </gloss>\n<plan> hands:2H-sym hs:B-flat loc:shoulder-R mov:circle palm:side </plan>"
+        },
+        {
+          "true": "AUTISM",
+          "pred": "HOLDTOGETHER",
+          "ok": 0,
+          "raw": "<gloss> HOLDTOGETHER </gloss>\n<plan> hands:2H-sym hs:L-open loc:neutral mov:circle palm:out </plan>"
+        },
+        {
+          "true": "FREEWAY",
+          "pred": "CHEW",
+          "ok": 0,
+          "raw": "<gloss> CHEW </gloss>\n<plan> hands:2H-sym hs:O-pinch loc:chest mov:circle palm:in </plan>"
+        },
+        {
+          "true": "YOU",
+          "pred": "BLOUSE",
+          "ok": 0,
+          "raw": "<gloss> BLOUSE </gloss>\n<plan> hands:L hs:5-open loc:neutral mov:tap palm:out </plan>"
+        },
+        {
+          "true": "VALIDATE",
+          "pred": "LAUGH",
+          "ok": 0,
+          "raw": "<gloss> LAUGH </gloss>\n<plan> hands:2H-sym hs:L-open loc:neutral mov:shake palm:out </plan>"
+        },
+        {
+          "true": "HAPPEN",
+          "pred": "SHOOT",
+          "ok": 0,
+          "raw": "<gloss> SHOOT </gloss>\n<plan> hands:2H-sym hs:L-open loc:shoulder-R mov:down palm:out </plan>"
+        },
+        {
+          "true": "DRUNK",
+          "pred": "DRUNK",
+          "ok": 1,
+          "raw": "<gloss> DRUNK </gloss>\n<plan> hands:R hs:S-fist loc:shoulder-R mov:down palm:in </plan>"
+        },
+        {
+          "true": "OWE",
+          "pred": "CHAMP",
+          "ok": 0,
+          "raw": "<gloss> CHAMP </gloss>\n<plan> hands:2H-sym hs:B-flat loc:shoulder-R mov:down palm:side </plan>"
+        },
+        {
+          "true": "CHEEK",
+          "pred": "HANDSOME",
+          "ok": 0,
+          "raw": "<gloss> HANDSOME </gloss>\n<plan> hands:R hs:O-pinch loc:shoulder-R mov:shake palm:out </plan>"
+        },
+        {
+          "true": "WINE",
+          "pred": "HANDSOME",
+          "ok": 0,
+          "raw": "<gloss> HANDSOME </gloss>\n<plan> hands:R hs:B-flat loc:shoulder-R mov:down palm:out </plan>"
+        }
+      ]
+    }
+  },
+  "mcq_diag": {
+    "mcq_t0.0": {
+      "acc": 0.85,
+      "misses": [
+        {
+          "q": "In Python, what does len({1, 2, 2, 3}) evaluate to? A) ",
+          "ans": "B",
+          "got": "C",
+          "raw": "C"
+        },
+        {
+          "q": "If a triangle has angles 90 and 35 degrees, what is the",
+          "ans": "B",
+          "got": "C",
+          "raw": "C"
+        },
+        {
+          "q": "In binary, what decimal number is 1010? A) 8 B) 10 C) 1",
+          "ans": "B",
+          "got": "C",
+          "raw": "C"
+        }
+      ]
+    },
+    "mcq_t0.4": {
+      "acc": 0.85,
+      "misses": [
+        {
+          "q": "In Python, what does len({1, 2, 2, 3}) evaluate to? A) ",
+          "ans": "B",
+          "got": "C",
+          "raw": "C"
+        },
+        {
+          "q": "If a triangle has angles 90 and 35 degrees, what is the",
+          "ans": "B",
+          "got": "C",
+          "raw": "C"
+        },
+        {
+          "q": "In binary, what decimal number is 1010? A) 8 B) 10 C) 1",
+          "ans": "B",
+          "got": "C",
+          "raw": "C"
+        }
+      ]
+    }
+  }
+}

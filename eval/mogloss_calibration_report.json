@@ -1,0 +1,185 @@
+{
+  "tokenizer_tag": "fsq_v6_full",
+  "calibrated_ref_face_h_over_iod": 1.9061,
+  "calibrated_ref_face_h_over_jaw": 0.8345,
+  "how2sign_1to1_alignment": {
+    "n_matched_val_v2": 50,
+    "body_mpjpe": 0.0101,
+    "wrist_mpjpe": 0.0168,
+    "lhand_mpjpe": 0.0258,
+    "rhand_mpjpe": 0.0231,
+    "face_mpjpe": 0.0054,
+    "aspect_est": 1.7778,
+    "wrist_corr": 0.9997
+  },
+  "zero_shot_fsq_v6_by_corpus": {
+    "how2sign": {
+      "clips_seen": 252,
+      "clips_kept": 250,
+      "keep_rate": 0.992,
+      "reject_reasons": {
+        "too_long": 2
+      },
+      "top_aspect_ratios": {
+        "1.78": 243,
+        "1.50": 4,
+        "1.63": 2,
+        "1.62": 1
+      },
+      "gates_passed": "13/13",
+      "failed_gates": [],
+      "key_metrics": {
+        "wrist_mpjpe": 0.0311,
+        "wrist_path_ratio": 0.9067,
+        "wrist_traj_corr": 0.9686,
+        "head_mpjpe": 0.0177,
+        "lhand_local_mpjpe": 0.0322,
+        "rhand_local_mpjpe": 0.0353,
+        "palm_facing_acc": 0.9494,
+        "face_local_mpjpe": 0.009,
+        "nmm_brow_raise_corr": 0.9431,
+        "nmm_head_yaw_corr": 0.9036
+      }
+    },
+    "openasl": {
+      "clips_seen": 258,
+      "clips_kept": 250,
+      "keep_rate": 0.969,
+      "reject_reasons": {
+        "too_long": 6,
+        "low_hand_valid": 2
+      },
+      "top_aspect_ratios": {
+        "1.78": 229,
+        "1.50": 11,
+        "0.56": 5,
+        "1.63": 2,
+        "0.52": 1,
+        "2.01": 1
+      },
+      "gates_passed": "6/13",
+      "failed_gates": [
+        "wrist_mpjpe",
+        "head_mpjpe",
+        "head_path_ratio",
+        "head_traj_corr",
+        "hand_local_mpjpe",
+        "palm_facing_acc",
+        "face_local_mpjpe"
+      ],
+      "key_metrics": {
+        "wrist_mpjpe": 0.0696,
+        "wrist_path_ratio": 0.8535,
+        "wrist_traj_corr": 0.9338,
+        "head_mpjpe": 0.1098,
+        "lhand_local_mpjpe": 0.0755,
+        "rhand_local_mpjpe": 0.0583,
+        "palm_facing_acc": 0.9016,
+        "face_local_mpjpe": 0.0145,
+        "nmm_brow_raise_corr": 0.909,
+        "nmm_head_yaw_corr": 0.8568
+      }
+    },
+    "youtube_asl": {
+      "clips_seen": 250,
+      "clips_kept": 250,
+      "keep_rate": 1.0,
+      "reject_reasons": {},
+      "top_aspect_ratios": {
+        "1.78": 245,
+        "1.97": 2,
+        "1.94": 1,
+        "1.93": 1,
+        "1.92": 1
+      },
+      "gates_passed": "11/13",
+      "failed_gates": [
+        "head_mpjpe",
+        "face_local_mpjpe"
+      ],
+      "key_metrics": {
+        "wrist_mpjpe": 0.0307,
+        "wrist_path_ratio": 0.9285,
+        "wrist_traj_corr": 0.9793,
+        "head_mpjpe": 0.0347,
+        "lhand_local_mpjpe": 0.0406,
+        "rhand_local_mpjpe": 0.0408,
+        "palm_facing_acc": 0.9374,
+        "face_local_mpjpe": 0.013,
+        "nmm_brow_raise_corr": 0.8983,
+        "nmm_head_yaw_corr": 0.8762
+      }
+    },
+    "wlasl2000_annotation_cut": {
+      "clips_seen": 250,
+      "clips_kept": 250,
+      "keep_rate": 1.0,
+      "reject_reasons": {},
+      "top_aspect_ratios": {
+        "1.00": 226,
+        "0.92": 8,
+        "0.91": 7,
+        "1.08": 3,
+        "0.90": 2,
+        "0.89": 2
+      },
+      "gates_passed": "5/13",
+      "failed_gates": [
+        "wrist_traj_corr",
+        "head_mpjpe",
+        "head_traj_corr",
+        "hand_local_mpjpe",
+        "palm_facing_acc",
+        "face_local_mpjpe",
+        "nmm_head_yaw_corr",
+        "nmm_head_roll_corr"
+      ],
+      "key_metrics": {
+        "wrist_mpjpe": 0.0541,
+        "wrist_path_ratio": 1.0099,
+        "wrist_traj_corr": 0.8725,
+        "head_mpjpe": 0.034,
+        "lhand_local_mpjpe": 0.093,
+        "rhand_local_mpjpe": 0.0501,
+        "palm_facing_acc": 0.8527,
+        "face_local_mpjpe": 0.0178,
+        "nmm_brow_raise_corr": 0.7041,
+        "nmm_head_yaw_corr": 0.5065
+      }
+    },
+    "asl_citizen": {
+      "clips_seen": 250,
+      "clips_kept": 250,
+      "keep_rate": 1.0,
+      "reject_reasons": {},
+      "top_aspect_ratios": {
+        "1.33": 246,
+        "1.50": 4
+      },
+      "gates_passed": "5/13",
+      "failed_gates": [
+        "head_mpjpe",
+        "head_traj_corr",
+        "hand_local_mpjpe",
+        "palm_facing_acc",
+        "face_local_mpjpe",
+        "nmm_head_yaw_corr",
+        "nmm_head_roll_corr",
+        "min_codebook_util"
+      ],
+      "key_metrics": {
+        "wrist_mpjpe": 0.0359,
+        "wrist_path_ratio": 0.9971,
+        "wrist_traj_corr": 0.9344,
+        "head_mpjpe": 0.0445,
+        "lhand_local_mpjpe": 0.0934,
+        "rhand_local_mpjpe": 0.0728,
+        "palm_facing_acc": 0.8761,
+        "face_local_mpjpe": 0.015,
+        "nmm_brow_raise_corr": 0.7087,
+        "nmm_head_yaw_corr": 0.5456
+      }
+    }
+  },
+  "elapsed_sec": 129.5
+}

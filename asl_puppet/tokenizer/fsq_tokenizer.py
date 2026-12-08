@@ -482,6 +482,45 @@ class FactoredASLTokenizer(nn.Module):
         head_roll = torch.atan2(eye_vec[..., 1], eye_vec[..., 0].clamp_min(1e-3))
         return torch.stack([brow_raise, brow_furrow, mouth_open, head_yaw, head_roll], dim=-1)
 
+    @staticmethod
+    def _extract_hand_stokoe_torch(hand_flat: torch.Tensor, sign: float) -> torch.Tensor:
+        """Differentiable scale-invariant Stokoe handshape features from [B, T, 40] wrist-local hand."""
+        h = hand_flat.view(*hand_flat.shape[:-1], 20, 2)  # joints 1..20 relative to wrist (0,0)
+        # Joint 9 (middle MCP) is index 8 in the 20 non-wrist hand joints
+        palm = torch.linalg.norm(h[..., 8, :], dim=-1, keepdim=True).clamp_min(1e-2)  # [B, T, 1]
+        h_norm = (h / palm.unsqueeze(-1)).clamp(-4.5, 4.5)  # [B, T, 20, 2]
+
+        # 15 intra-finger bone unit vectors (3 per finger: 0->1->2->3, 4->5->6->7, 8->9->10->11, 12->13->14->15, 16->17->18->19)
+        p_idx = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 18]
+        c_idx = [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19]
+        bv = h[..., c_idx, :] - h[..., p_idx, :]
+        bu = bv / torch.linalg.norm(bv, dim=-1, keepdim=True).clamp_min(1e-3)  # [B, T, 15, 2]
+
+        # 4 thumb-to-fingertip pinch distances + 3 adjacent fingertip spreads (normalized by palm)
+        # Tips in 0..19 indexing: thumb=3, index=7, middle=11, ring=15, pinky=19
+        pinches = [torch.linalg.norm(h[..., 3, :] - h[..., ti, :], dim=-1) / palm.squeeze(-1) for ti in (7, 11, 15, 19)]
+        spreads = [
+            torch.linalg.norm(h[..., a, :] - h[..., b, :], dim=-1) / palm.squeeze(-1)
+            for a, b in ((7, 11), (11, 15), (15, 19))
+        ]
+        # 2D palm-facing cross normal: index MCP (idx 4) x pinky MCP (idx 16)
+        vi = h[..., 4, :]
+        vp = h[..., 16, :]
+        cross = (vi[..., 0] * vp[..., 1] - vi[..., 1] * vp[..., 0]) / (
+            torch.linalg.norm(vi, dim=-1) * torch.linalg.norm(vp, dim=-1) + 1e-4
+        )
+        pf = (sign * cross).clamp(-1.0, 1.0)
+        scalars = torch.stack([*pinches, *spreads, pf], dim=-1)  # [B, T, 8]
+
+        return torch.cat(
+            [
+                h_norm.reshape(*hand_flat.shape[:-1], 40),
+                bu.reshape(*hand_flat.shape[:-1], 30),
+                scalars,
+            ],
+            dim=-1,
+        )  # [B, T, 78]
+
     def compute_loss(
         self,
         target_parts: dict[str, torch.Tensor],
@@ -490,14 +529,16 @@ class FactoredASLTokenizer(nn.Module):
         *,
         vel_weight: float = 0.75,
         nmm_weight: float = 2.0,
+        hand_geom_weight: float = 0.0,
+        hand_part_mult: float = 1.5,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Weighted L1 position + L1 velocity + brow-prioritized facial NMM loss."""
+        """Weighted L1 position + L1 velocity + facial NMM loss + optional Stokoe handshape geometry loss."""
         part_mult = {
             "torso": 0.9,
             "larm": 2.0,
             "rarm": 2.0,
-            "lhand": 1.5,
-            "rhand": 1.5,
+            "lhand": hand_part_mult,
+            "rhand": hand_part_mult,
             "face": 1.2,
         }
         total = torch.tensor(0.0, device=target_parts["torso"].device)
@@ -557,6 +598,31 @@ class FactoredASLTokenizer(nn.Module):
         total = total + (0.4 * nmm_weight) * nmm_loss + (0.6 * nmm_weight) * nmm_dyn_loss
         logs["face_nmm_l1"] = float(nmm_loss.detach().cpu())
         logs["face_nmm_dyn_l1"] = float(nmm_dyn_loss.detach().cpu())
+
+        # Optional direct Stokoe handshape geometry supervision (palm-normalized fingers + bone dirs + pinch + palm normal)
+        if hand_geom_weight > 0.0:
+            hg_losses = []
+            for hname, hsign in (("lhand", -1.0), ("rhand", 1.0)):
+                ht = self._extract_hand_stokoe_torch(target_parts[hname], hsign)
+                hr = self._extract_hand_stokoe_torch(recon_parts[hname], hsign)
+                # Emphasize bone unit vectors (40:70) and pinch/palm scalars (70:78) for crisp minimal pairs
+                hw = torch.ones((78,), device=ht.device, dtype=ht.dtype)
+                hw[40:70] = 2.0
+                hw[70:78] = 3.0
+                herr = (hr - ht).abs() * hw
+                if mask is not None:
+                    m = mask.unsqueeze(-1).float()
+                    # Weight frames where hand is actually active/non-collapsed (palm > 0.05 sw)
+                    t_palm = torch.linalg.norm(
+                        target_parts[hname].view(*target_parts[hname].shape[:-1], 20, 2)[..., 8, :], dim=-1, keepdim=True
+                    )
+                    hm = m * (t_palm > 0.05).float()
+                    hl = (herr * hm).sum() / (hm.sum() * hw.sum()).clamp_min(1.0)
+                else:
+                    hl = herr.sum(dim=-1).mean() / hw.sum()
+                hg_losses.append(hl)
+                logs[f"{hname}_stokoe_l1"] = float(hl.detach().cpu())
+            total = total + hand_geom_weight * 0.5 * (hg_losses[0] + hg_losses[1])
 
         logs["total_loss"] = float(total.detach().cpu())
         return total, logs

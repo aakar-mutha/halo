@@ -1,11 +1,12 @@
 # ASL Puppet (`ft-mistral`) — Session Progress & Handoff Log
 
-**Last updated:** 2026-12-04 (21:41 IST)  
+**Last updated:** 2026-12-04 (23:40 IST)  
 **Deadline:** Dec 10, 2026, 11:59 PM CET (10:59 PM UTC)  
-**Track / Base Model:** `ft-mistral` · `mistralai/Ministral-3-8B-Instruct-2512-BF16`  
+**Track / Base Model:** `ft-mistral` ONLY · `mistralai/Ministral-3-8B-Instruct-2512-BF16`  
 **Partner Tracks:** `["modal", "nebius", "white-circle"]`  
-**Private Repo / Branch:** `aakar-mutha/halo-private` (`work`, synced to Halo `competition` `db5cca3f2f529557a50dc9c76d116469dfbbdb32`)  
-**HuggingFace Private Repos (flip public before cutoff):** `iamaakar/asl`, `iamaakar/asl-puppet-sft`, `iamaakar/asl-puppet-grpo`, `iamaakar/ministral3-8b-asl-puppet-sft`, `iamaakar/ministral3-8b-asl-puppet-grpo`
+**Private Repo / Branch:** `aakar-mutha/halo-private` (`work` @ `f4dee74b`, 0 Halo core edits, synced to Halo `competition` `db5cca3f2f529557a50dc9c76d116469dfbbdb32`)  
+**Upstream Halo Contribution:** Bug report `whitecircle/halo#402` + PR `whitecircle/halo#401` (`Dockerfile.vllm` `python -> python3` symlink + verification test, awaiting maintainer `/approve @aakar-mutha`)  
+**HuggingFace Private Repos (DO NOT flip public until approved):** `iamaakar/asl`, `iamaakar/asl-puppet-sft`, `iamaakar/asl-puppet-grpo`, `iamaakar/ministral3-8b-asl-puppet-sft`, `iamaakar/ministral3-8b-asl-puppet-grpo`
 
 ---
 
@@ -69,14 +70,56 @@
   - **Base `Ministral-3-8B`:** `0.0%` decodable, `headline=0.0590`, White Circle `zero_flag=0.0%`.
   - **Stage-1 SFT (`t=0.75, top_p=0.92`):** `100%` decodable, **beats Retrieval Floor** on `wrist_dtw=0.3601` (vs `0.3974`), `body_dtw=0.1610` (vs `0.1772`), `lhand=0.2179` (vs `0.2418`), `face=0.0456` (vs `0.0498`), `palm=69.4%` (vs `62.5%`), high prompt diversity (`pairwise_wrist_l2=0.771`), `headline=0.3744`.
   - **Remaining bug caught by anti-slop eval + White Circle:** 89% of clips drift into 2-step resting oscillation instead of emitting `</motion>` (`has_motion_tags=10.9%`, `duration_ratio=4.51x`, `wrist_path_ratio=0.453`, White Circle truncation flag `81.6%`).
-- **Stage-2 Halo 1.3.0 Offline GRPO (`asl_puppet/modal/stage2_grpo_modal.py`, deployed on Modal `am13480`):**
-  - vLLM `K=8` rollouts (600 prompts, 4 plain + 4 `rep_pen=1.08`) → D3 kinematic + hard clean-stop/anti-oscillation + 25% live White Circle 5-policy scoring → `halo launch grpo/offline` (`loss_type: grpo`, `best_completion_emphasis: 2.0`, `kl_beta: 0.02`) → unseen `test_v2` re-eval.
+- **Stage-2 Halo 1.3.0 Offline GRPO COMPLETE (`asl_puppet/modal/stage2_grpo_modal.py`, Modal `am13480`, `fc-01M90Z45G95ZM8J4BCGS1NDDG6`):**
+  - **Step 1 (vLLM `1× H200`, `halo:vllm-0.32.0-1.3.0`):** Generated **4,800 rollouts** (`K=8 × 600` prompts: 4 plain + 4 `rep_pen=1.08`) in **199s** at **10k–13.3k tok/s** (note: staged weights to `/tmp` NVMe, `VLLM_USE_V2_MODEL_RUNNER=0`, `enforce_eager=True`, `limit_mm_per_prompt={"image": 0}`).
+  - **Step 2 (`1× L4`):** Scored all 4,800 rollouts with D3 kinematics + clean-stop/anti-oscillation gates + **1,411 live White Circle verdicts** across 200 full `K=8` groups → pushed **592 groups (4,736 rollouts)** to private `iamaakar/asl-puppet-grpo` (`mean_worst=0.2845 → mean_best=0.6357`).
+  - **Step 3 (`2× H200`, untouched `halo launch grpo/offline`):** 562/562 steps (2.0 epochs, `loss_type: grpo`, `best_completion_emphasis: 2.0`, `kl_beta: 0.02`, `generate_eval_examples: false`, `2.33 s/step`, `52.9 GiB` peak, `+0.71 nats/token` pos-vs-neg separation) → pushed private `iamaakar/ministral3-8b-asl-puppet-grpo`.
+  - **Step 4 (`1× H200`, unseen `test_v2`, `N=120`, pure `temp=0.75, rep_pen=1.0`, `iamaakar/asl/eval/grpo_stage2_r1_t075_s42/`):**
+    - Clean `</motion>` closure: **`10.9% → 100.0%` (120/120)**; Valid tuple frac: **`86.3% → 99.79%`**; Repeat frac: **`0.134 → 0.053`**.
+    - Duration ratio: **`4.51× → 1.10×`** (ideal `1.00×`); Wrist path ratio: **`0.453 → 0.588`**.
+    - DTW MPJPE (all beat Retrieval Floor): `wrist=0.3488`, `body=0.150`, `face=0.043`, `rhand=0.213`, `lhand=0.218`, `palm=67.1%`, `nmm=61.1%`.
+    - White Circle 5-Policy Judge: Truncation flag **`81.6% → 0.0%` (0/39)**; Zero-flag rate **`18.4% → 89.7%`**; Mean WC reward **`0.826 → 0.9795`** (only remaining flag: NMM `10.3%`, 4/39). Headline score: `0.0590 (Base) → 0.3744 (SFT) → 0.4315 (GRPO)`.
+- **HONEST `30×30` Matched-vs-Random Trajectory Permutation Audit (CRITICAL FINDING):**
+  - Audited local viewer JSONs (`C:\Users\qc_wo\OneDrive\Desktop\Projects\halo\{sft_stage1_t075,grpo_stage2_t075}_viewer_{real,pred}.json`, 30/30 IDs aligned) on **raw**, **clip-centered** (removes framing/height offset), and **velocity** wrist trajectories:
+    - **Stage-1 SFT (`N=30`):** `RAW` `0.6395` vs `0.7004` (`closer=19/30`, `R@1=2/30`); **`CENTERED` `0.3275` vs `0.3239` (`R@1=0/30`, `corr=+0.116` vs `+0.099`)**; **`VEL` `0.1304` vs `0.1281` (`R@1=1/30`, `corr=+0.099` vs `+0.102`)**.
+    - **Stage-2 GRPO (`N=30`):** `RAW` `0.5734` vs `0.5368` (`closer=15/30`, `R@1=1/30`); **`CENTERED` `0.3554` vs `0.3479` (`R@1=1/30`, `corr=+0.256` vs `+0.198`)**; **`VEL` `0.1159` vs `0.1168` (`R@1=0/30`, `corr=+0.248` vs `+0.225`)**.
+  - **Root-Cause Diagnosis (why Stage 1 isn't grounding real per-sign trajectories yet):**
+    1. **No isolated-sign lexical anchor:** Training only on 30k unaligned 5–12s How2Sign paragraphs (~12 words, 11 signers, zero word boundaries) forces the LLM to deconvolve the entire ASL vocabulary from sentence-level supervision alone.
+    2. **Base-52 serialization scrambles FSQ 3D topology (`fsq_tokenizer.py:132-137`):** `(8,8,8)` FSQ flattens `(d0,d1,d2)` in base-8 (`d0 + 8*d1 + 64*d2`), then `_encode_dl` re-encodes in base-52 (`val // 52`, `val % 52`). Because `52` does not divide `64`, stepping `+1` along `d2` scrambles both digit and letter (`+12 mod 52`), destroying spatial neighborhood structure for the LLM.
+    3. **Severe Stage-1 SFT underfitting:** Stopped at 386 steps (2 epochs, `lr=1e-5`) with `train_loss=1.677 == eval_loss=1.674` — nowhere near convergence, and no explicit length plan (`<steps>`) before `<motion>`.
+    4. **Non-contrastive Stage-2 reward:** Rewarding raw `wrist_dtw` + `has_close` + `dur_score` rewarded safe chest-height signing (`pairwise_wrist_l2: 0.771 → 0.400`) instead of prompt-specific trajectories.
+  - **Architecture Decision on Custom Loss:** Do **NOT** write a custom Stage-1 SFT loss (continuous L1/L2 makes mean-pose blur worse, and keeping Halo core untouched keeps `ft-mistral` clean). Put custom domain math into **Stage-1 token geometry + isolated/bi-directional data** and **Stage-2 contrastive GRPO reward**.
 
 ---
 
-## 3. Next Steps (Dec 5–9 → Cutoff Dec 10, 11:59 PM CET)
+## 3. Next Steps — Pick Up Tomorrow (Dec 5 → Cutoff Dec 10, 11:59 PM CET)
 
-1. Verify Stage-2 Offline GRPO crushes the truncation/oscillation flag (`81.6% → <15%`) and boosts `wrist_path_ratio`, `duration_ratio`, and D3 viewer visual quality (optional Round 2 GRPO or ASL-Citizen lexical anchor if needed).
-2. Run Competition Step 4 General Capability check (Base vs. SFT vs. GRPO) and 3-seed final eval via single-command `finetune.eval_command`.
-3. Build & publish the public HF Space writeup (`"Platforms used"` covering `modal`, `nebius`, `white-circle`) + interactive 60 FPS D3 ASL Puppet demo.
-4. Fill `competition/submission.yaml` (`final_review: true`, `partner_tracks: ["modal", "nebius", "white-circle"]`) + `competition/SUBMISSION.md`, flip HF repos public, post on X, and push final commit before Dec 10, 11:59 PM CET.
+### Priority 1: Stage-1 v2 Trajectory-Grounding Fix (Zero Halo Core Edits, ~2.5–3h Modal)
+1. **Acquire & extract isolated single-sign ASL dataset (WLASL and/or ASL-Citizen):**
+   - Check fastest clean HF/public mirror for **WLASL** (~12k–21k clips / 2,000 glosses) or **ASL-Citizen** (~83k clips / 2,731 glosses).
+   - Extract with our existing Modal `10× L4` RTMPose WholeBody pipeline (`asl_puppet/modal/extract_modal.py`), verify zero overlap with How2Sign `val_v2`/`test_v2`, and upload to private `iamaakar/asl`.
+2. **Fix FSQ serialization to be axis-aligned (eliminate base-52 scrambling):**
+   - Update `asl_puppet/tokenizer/fsq_tokenizer.py` from `(8, 8, 8)` + base-52 to **`(8, 7, 7)`** (`392` codes — still exact 2 Tekken tokens/part, zero vocab resize): `digit = d0 ∈ 0..7`, `letter = d1*7 + d2 ∈ a..W` (49 letters) — or explicit quantized `(x, y)` spatial bins for `larm`/`rarm` + `(8, 7, 7)` for hands/face.
+   - Retrain FSQ v6 on cached `30.5k` How2Sign `train_v2` + isolated signs (~15 min on Modal L4) and verify all **13/13 frozen Gate-0/Gate-1 numeric gates** pass on `val_v2` & `test_v2`.
+3. **Build Stage-1 v2 SFT Dataset (`iamaakar/asl-puppet-sft-v2`):**
+   - Mix: **isolated signs** (`<gloss> WORD </gloss> → <steps> N </steps> → <motion>`) + **How2Sign paragraphs** (with `<steps> N </steps>` length plan) + **~25% bi-directional reverse rows (`<motion> → <gloss> + English`)** to force discriminative sign-to-motion representations + **20% UltraChat replay** (Competition Step 4).
+   - Strict normalized-English dedup against `val_v2` & `test_v2` (Competition Step 3).
+4. **Train Stage-1 v2 SFT to actual convergence (stock Halo `sft` on `2× H200`):**
+   - Update SFT config to **5–6 epochs**, `lr = 2.5e-5` (cosine decay), monitor `eval_loss` until it flattens.
+   - **Immediate Gate Check before touching GRPO:** Run `eval_asl_model.py` + our **`30×30` raw / centered / velocity permutation audit** on unseen `test_v2` (and isolated-sign held-out test!) — require centered/velocity `R@1`, `Top-5`, and `matched < random` to jump decisively above chance!
+
+### Priority 2: Contrastive Stage-2 Halo Offline GRPO (v2)
+5. **Upgrade `score_grpo_completion` in `stage2_grpo_modal.py` to Contrastive Trajectory Specificity:**
+   - Replace raw-only wrist DTW with **contrastive margin** (`median_unmatched_dtw - matched_dtw` in clip-centered coordinates) + **velocity correlation margin** + **isolated-sign / reverse-gloss consistency** + **physical NMM amplitude** (`brow`/`headshake` to clear the last 10.3% White Circle NMM flag) + clean `</motion>` stop + live **White Circle 5-policy checklist**.
+   - Run untouched `halo launch grpo/offline`, then re-run `30×30` permutation audit + human visual inspection in the 60 FPS D3 viewer to verify Stage-2 improves **both** formatting/NMM **and** real trajectory specificity.
+
+### Priority 3: Competition Verification, Demo & Submission (Dec 7–9, WELL before Dec 10 11:59 PM CET)
+6. **Reproducible 3-Seed Eval + Competition Step 4 General Capability Check:**
+   - Add lightweight deterministic general-capability check (Base vs. final GRPO) to `eval_asl_model.py`.
+   - Run final single-command `finetune.eval_command` inside the clean stock Halo image (no tokens, no extra `pip install`) across **3 seeds (`42, 43, 44`)** with paired bootstrap p-values.
+7. **Public HF Space (Writeup + Live 60 FPS D3 ASL Puppet Viewer, no sign-in required):**
+   - Full technical writeup: Base → SFT v1 → GRPO v1 (honest permutation-audit diagnosis!) → Stage-1 v2 → Contrastive GRPO v2, reproduction commands, credits, `Team lead: @aakar-mutha`, and `"Platforms used"` covering **Modal**, **Nebius Token Factory**, and **White Circle**.
+8. **Final Cleanup & Public Release (ONLY upon explicit user sign-off before cutoff):**
+   - Prune obsolete `asl_puppet/kaggle/` and internal `PROGRESS.md` from `work` if desired; keep Halo core untouched.
+   - Fill `competition/submission.yaml` (`final_review: true`, `partner_tracks: ["modal", "nebius", "white-circle"]`) & matching 1-page `competition/SUBMISSION.md`; add White Circle Halo Competition notice to HF model/dataset cards.
+   - Secret-scan (`trufflehog`) + optionally pack `trajectories.tar.gz`; flip HF repos public; user supplies X post URL (`finetune.post`); `git push public work` before Dec 10, 11:59 PM CET.

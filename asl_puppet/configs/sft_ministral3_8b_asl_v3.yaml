@@ -1,0 +1,56 @@
+# Stage 1 v3 SFT — Multi-Corpus Native-RTMPose FSQ-v8 Ministral-3-8B (Fluent + Isolated + Reverse + General Replay)
+# Track: ft-mistral | Zero Halo core edits | Public dataset & public model repo
+# Launch (1 node, 2x H100):
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True halo launch sft asl_puppet/configs/sft_ministral3_8b_asl_v3.yaml -n 2
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false               # Liger has no applier for Mistral3ForConditionalGeneration
+
+# --- Dataset (PUBLIC HF dataset iamaakar/asl-puppet-sft-v3, 150k multi-corpus FSQ-v8 rows) ---
+dataset:
+- iamaakar/asl-puppet-sft-v3@train
+conversation_field: messages
+test_size: 0.01
+
+# --- Training (~1.5 epochs on 2x H100 -> ~1.8-2.0 hrs, ~$15-16, well within $35 budget!) ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+num_train_epochs: 1.5
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 0.04
+weight_decay: 0.01
+seed: 42
+
+# --- Sequence Length & Packing ---
+max_length: 4096
+packing: true
+
+# --- Output ---
+output_dir: /mnt/halo/checkpoints/sft-v3-ministral3-8b-asl-multicorpus
+eval_strategy: steps
+eval_steps: 150
+save_steps: 300
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging & Monitoring ---
+logging_steps: 1
+logging_first_step: true
+enable_efficiency_metrics: true
+generate_eval_examples: false
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 4
+
+# --- PEFT ---
+use_peft: false
+
+# --- Tokens & Chat Template ---
+assistant_message_template: "[/INST]"

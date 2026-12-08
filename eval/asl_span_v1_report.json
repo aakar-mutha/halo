@@ -1,0 +1,133 @@
+{
+  "model": "ASLSpanModel_v1_causal_5Hz_streaming",
+  "ms_per_beat_gpu": 3.666,
+  "realtime_budget_ms": 200.0,
+  "benchmarks": {
+    "openasl_test_unseen": {
+      "benchmark": "openasl_test_unseen",
+      "n_clips": 253,
+      "streaming_progression": {
+        "pct_25": {
+          "len32_r1": 0.1295,
+          "len32_r5": 0.4152,
+          "mean_conf": 0.7865,
+          "conf_when_top5": 0.8078,
+          "conf_when_miss": 0.7673
+        },
+        "pct_50": {
+          "len32_r1": 0.1562,
+          "len32_r5": 0.4911,
+          "mean_conf": 0.7977,
+          "conf_when_top5": 0.8214,
+          "conf_when_miss": 0.7716
+        },
+        "pct_75": {
+          "len32_r1": 0.1964,
+          "len32_r5": 0.5357,
+          "mean_conf": 0.7974,
+          "conf_when_top5": 0.8223,
+          "conf_when_miss": 0.7623
+        },
+        "pct_100": {
+          "len32_r1": 0.192,
+          "len32_r5": 0.5357,
+          "mean_conf": 0.8033,
+          "conf_when_top5": 0.8261,
+          "conf_when_miss": 0.7702
+        }
+      },
+      "boundary_f1_400ms": 0.2399,
+      "boundary_prec": 0.4088,
+      "boundary_rec": 0.1697,
+      "nmm_f1": {
+        "neg": 0.1417,
+        "wh-q": 0.0328
+      }
+    },
+    "openasl_val": {
+      "benchmark": "openasl_val",
+      "n_clips": 594,
+      "streaming_progression": {
+        "pct_25": {
+          "len32_r1": 0.1493,
+          "len32_r5": 0.4757,
+          "mean_conf": 0.8206,
+          "conf_when_top5": 0.819,
+          "conf_when_miss": 0.8215
+        },
+        "pct_50": {
+          "len32_r1": 0.1927,
+          "len32_r5": 0.533,
+          "mean_conf": 0.8333,
+          "conf_when_top5": 0.8312,
+          "conf_when_miss": 0.834
+        },
+        "pct_75": {
+          "len32_r1": 0.2361,
+          "len32_r5": 0.566,
+          "mean_conf": 0.8279,
+          "conf_when_top5": 0.8344,
+          "conf_when_miss": 0.8177
+        },
+        "pct_100": {
+          "len32_r1": 0.2483,
+          "len32_r5": 0.566,
+          "mean_conf": 0.7996,
+          "conf_when_top5": 0.8155,
+          "conf_when_miss": 0.7795
+        }
+      },
+      "boundary_f1_400ms": 0.4723,
+      "boundary_prec": 0.54,
+      "boundary_rec": 0.4197,
+      "nmm_f1": {
+        "neg": 0.1961,
+        "yn-q": 0.112,
+        "wh-q": 0.0505
+      }
+    },
+    "how2sign_val_v2": {
+      "benchmark": "how2sign_val_v2",
+      "n_clips": 1532,
+      "streaming_progression": {
+        "pct_25": {
+          "len32_r1": 0.0778,
+          "len32_r5": 0.2773,
+          "mean_conf": 0.7313,
+          "conf_when_top5": 0.7459,
+          "conf_when_miss": 0.7261
+        },
+        "pct_50": {
+          "len32_r1": 0.107,
+          "len32_r5": 0.3098,
+          "mean_conf": 0.7267,
+          "conf_when_top5": 0.7201,
+          "conf_when_miss": 0.7305
+        },
+        "pct_75": {
+          "len32_r1": 0.1057,
+          "len32_r5": 0.3191,
+          "mean_conf": 0.722,
+          "conf_when_top5": 0.7275,
+          "conf_when_miss": 0.7195
+        },
+        "pct_100": {
+          "len32_r1": 0.113,
+          "len32_r5": 0.3424,
+          "mean_conf": 0.7149,
+          "conf_when_top5": 0.7205,
+          "conf_when_miss": 0.7131
+        }
+      },
+      "boundary_f1_400ms": 0.1806,
+      "boundary_prec": 0.5185,
+      "boundary_rec": 0.1094,
+      "nmm_f1": {
+        "neg": 0.2141,
+        "yn-q": 0.0584,
+        "wh-q": 0.0455
+      }
+    }
+  },
+  "elapsed_sec": 1532.6
+}

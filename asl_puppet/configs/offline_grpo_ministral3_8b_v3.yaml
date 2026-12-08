@@ -1,0 +1,65 @@
+# Stage 2 v3 Multi-Corpus Contrastive Offline GRPO — Ministral-3-8B (FSQ v8 + Matcher v4 + Recognizer v4)
+# Track: ft-mistral | Untouched Halo 1.3.0 core | Public dataset & public model repo
+# Rollouts scored STRICTLY by RL-side models (Matcher v4 rl_reward Conformer+MPNet + Recognizer v4 Conformer
+# + exact ground-truth reverse reading + physical duration/anti-freeze gates + White Circle policy audit).
+# Held-out evaluation uses strictly disjoint Eval Judges (Matcher v4 eval_judge Dilated SE-ResNet+BGE-base
+# + Recognizer v4 Dilated SE-ResNet + Causal 5 Hz ASL-Span v2).
+
+# --- Model (Stage-1 v3 Multi-Corpus SFT checkpoint) ---
+model_name_or_path: /mnt/halo/checkpoints/sft-v3-ministral3-8b-asl-multicorpus
+use_liger_kernel: false
+
+# --- Dataset (PUBLIC pre-scored K=8 rollouts per prompt) ---
+dataset:
+- iamaakar/asl-puppet-grpo-v3@train
+test_size: 0.05
+
+# --- Offline GRPO Hyperparameters ---
+advantage_method: quantile_norm
+loss_type: grpo
+best_completion_emphasis: 2.0
+kl_beta: 0.03                         # Clean KL anchor prevents reward hacking & preserves General MCQ >= 90%
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+drop_degenerate_groups: true
+
+# --- Training (~45-55 min on 2x H100 = ~$6.50) ---
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+num_train_epochs: 2.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+seed: 42
+
+# --- Sequence Lengths ---
+max_prompt_length: 512
+max_completion_length: 1024
+
+# --- Output ---
+output_dir: /mnt/halo/checkpoints/grpo-v3-ministral3-8b-asl
+save_steps: 100
+eval_strategy: steps
+eval_steps: 50
+generate_eval_examples: false
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+enable_efficiency_metrics: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+
+# --- PEFT ---
+use_peft: false

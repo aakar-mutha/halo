@@ -29,7 +29,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
-from asl_puppet.eval.sign_recognizer import canonical_to_stokoe_features
+from asl_puppet.eval.sign_recognizer import (
+    _ConformerBlock,
+    _DilatedSEResBlock,
+    canonical_to_stokoe_features,
+    canonical_to_stokoe_v4_features,
+)
 
 
 class _DilatedResBlock1D(nn.Module):
@@ -59,6 +64,8 @@ class MotionTextMatcherV2(nn.Module):
         motion_arch: str = "transformer",
         embed_dim: int = 256,
         hidden_dim: int = 384,
+        feature_version: str = "v3",
+        fixed_len: int = 96,
         freeze_text_bottom: bool = True,
         unfreeze_last_n_layers: int = 2,
         from_pretrained_text: bool = True,
@@ -69,6 +76,9 @@ class MotionTextMatcherV2(nn.Module):
         self.motion_arch = motion_arch
         self.embed_dim = embed_dim
         self.hidden_dim = hidden_dim
+        self.feature_version = feature_version
+        self.fixed_len = fixed_len
+        self.in_dim = 692 if feature_version == "v4" else 532
 
         # Text backbone (loaded from pretrained during training, or from saved config+state_dict during eval)
         if from_pretrained_text:
@@ -97,13 +107,14 @@ class MotionTextMatcherV2(nn.Module):
         self.t_glob_proj = nn.Sequential(nn.LayerNorm(t_dim), nn.Linear(t_dim, embed_dim))
         self.t_tok_proj = nn.Sequential(nn.LayerNorm(t_dim), nn.Linear(t_dim, embed_dim))
 
-        # Motion stem: 532-dim Stokoe features -> stride-4 downsampling (~3.75 Hz sign-segment resolution)
+        # Motion stem: 532-dim (v3) or 692-dim (v4) Stokoe features -> stride-4 downsampling
+        self.m_in_norm = nn.LayerNorm(self.in_dim) if feature_version == "v4" else None
         self.m_stem = nn.Sequential(
-            nn.Conv1d(532, hidden_dim, kernel_size=5, stride=2, padding=2),
-            nn.BatchNorm1d(hidden_dim),
+            nn.Conv1d(self.in_dim, hidden_dim, kernel_size=5, stride=2, padding=2),
+            nn.GroupNorm(8, hidden_dim) if feature_version == "v4" else nn.BatchNorm1d(hidden_dim),
             nn.GELU(),
             nn.Conv1d(hidden_dim, hidden_dim, kernel_size=5, stride=2, padding=2),
-            nn.BatchNorm1d(hidden_dim),
+            nn.GroupNorm(8, hidden_dim) if feature_version == "v4" else nn.BatchNorm1d(hidden_dim),
             nn.GELU(),
         )
         if motion_arch == "transformer":
@@ -118,6 +129,11 @@ class MotionTextMatcherV2(nn.Module):
             )
             self.m_backbone: nn.Module = nn.TransformerEncoder(enc_layer, num_layers=4)
             self.m_pos_emb = nn.Parameter(torch.randn(1, 128, hidden_dim) * 0.02)
+        elif motion_arch == "conformer":
+            self.m_backbone = nn.ModuleList(
+                [_ConformerBlock(hidden_dim, nhead=8, kernel_size=7, dropout=0.15) for _ in range(6)]
+            )
+            self.m_pos_emb = nn.Parameter(torch.randn(1, 128, hidden_dim) * 0.02)
         elif motion_arch == "dilated_resnet":
             self.m_backbone = nn.Sequential(
                 _DilatedResBlock1D(hidden_dim, dilation=1, dropout=0.15),
@@ -126,6 +142,14 @@ class MotionTextMatcherV2(nn.Module):
                 _DilatedResBlock1D(hidden_dim, dilation=1, dropout=0.15),
                 _DilatedResBlock1D(hidden_dim, dilation=2, dropout=0.15),
                 _DilatedResBlock1D(hidden_dim, dilation=4, dropout=0.15),
+            )
+            self.m_pos_emb = None
+        elif motion_arch == "se_dilated_resnet":
+            self.m_backbone = nn.ModuleList(
+                [
+                    _DilatedSEResBlock(hidden_dim, dilation=d, dropout=0.15)
+                    for d in (1, 2, 4, 8, 1, 2, 4, 8)
+                ]
             )
             self.m_pos_emb = None
         else:
@@ -137,42 +161,60 @@ class MotionTextMatcherV2(nn.Module):
         self.logit_scale = nn.Parameter(torch.tensor(math.log(14.0)))
 
     def encode_motion(
-        self, xy: torch.Tensor, mask: torch.Tensor | None = None, *, fixed_len: int = 96
+        self, xy: torch.Tensor, mask: torch.Tensor | None = None, *, fixed_len: int | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Returns (m_glob [B, D], m_seg [B, T', D], seg_mask [B, T']).
 
-        Computes 532-dim Stokoe features at native 15 FPS (preserving true hand speed), then resamples
-        each valid clip to `fixed_len=96` frames so clip duration leaks ZERO bits (constant-pose same-duration
-        cheat collapses mathematically to exact chance!), while two-way MaxSim still penalizes padded clips.
+        Computes Stokoe v3 (532-d) or v4 (692-d) features at native 15 FPS in FP32 (preserving true hand speed),
+        then resamples each valid clip to `fixed_len` frames so clip duration leaks ZERO bits.
         """
-        feats = canonical_to_stokoe_features(xy)  # [B, T, 532]
+        fl = fixed_len if fixed_len is not None else self.fixed_len
+        with torch.amp.autocast("cuda", enabled=False):
+            if self.feature_version == "v4":
+                feats = canonical_to_stokoe_v4_features(xy.float())  # [B, T, 692]
+            else:
+                feats = canonical_to_stokoe_features(xy.float())  # [B, T, 532]
+        if self.m_in_norm is not None:
+            feats = self.m_in_norm(feats.to(self.m_in_norm.weight.dtype))
+        else:
+            feats = feats.to(self.m_stem[0].weight.dtype)
+
         bsz = feats.shape[0]
         res_list = []
         for i in range(bsz):
             t_valid = int(mask[i].sum().item()) if mask is not None else feats.shape[1]
             t_valid = max(2, min(t_valid, feats.shape[1]))
-            fi = feats[i, :t_valid].transpose(0, 1).unsqueeze(0)  # [1, 532, t_valid]
-            res_list.append(F.interpolate(fi, size=fixed_len, mode="linear", align_corners=False)[0])
+            fi = feats[i, :t_valid].transpose(0, 1).unsqueeze(0)  # [1, C, t_valid]
+            res_list.append(F.interpolate(fi, size=fl, mode="linear", align_corners=False)[0])
         resampled = torch.stack(res_list, dim=0)
 
-        h = self.m_stem(resampled)  # [B, H, fixed_len // 4 = 24]
+        h = self.m_stem(resampled)  # [B, H, fl // 4]
         t_out = h.shape[2]
         seg_mask = torch.ones((bsz, t_out), dtype=torch.bool, device=xy.device)
 
-        if self.motion_arch == "transformer":
+        if self.motion_arch in ("transformer", "conformer"):
             ht = h.transpose(1, 2)  # [B, T', H]
             pos = self.m_pos_emb[:, : min(t_out, self.m_pos_emb.shape[1]), :]
             if t_out > self.m_pos_emb.shape[1]:
                 pos = F.interpolate(self.m_pos_emb.transpose(1, 2), size=t_out, mode="linear", align_corners=False).transpose(1, 2)
             ht = ht + pos
-            ht = self.m_backbone(ht)
+            if self.motion_arch == "transformer":
+                ht = self.m_backbone(ht)
+            else:
+                for blk in self.m_backbone:
+                    ht = blk(ht)
+        elif self.motion_arch == "se_dilated_resnet":
+            hc = h
+            for blk in self.m_backbone:
+                hc = blk(hc)
+            ht = hc.transpose(1, 2)
         else:
             ht = self.m_backbone(h).transpose(1, 2)  # [B, T', H]
 
         logits = self.m_attn_pool(ht).squeeze(-1)
         w = torch.softmax(logits, dim=-1).unsqueeze(-1)
-        m_glob = F.normalize(self.m_glob_proj((ht * w).sum(dim=1)), dim=-1)
-        m_seg = F.normalize(self.m_seg_proj(ht), dim=-1)
+        m_glob = F.normalize(self.m_glob_proj((ht * w).sum(dim=1)).float(), dim=-1)
+        m_seg = F.normalize(self.m_seg_proj(ht).float(), dim=-1)
         return m_glob, m_seg, seg_mask
 
     def encode_text(
@@ -185,8 +227,8 @@ class MotionTextMatcherV2(nn.Module):
         # Mean-pool over valid tokens
         denom = am.float().sum(dim=1, keepdim=True).clamp_min(1.0)
         mean_h = (h * am.float().unsqueeze(-1)).sum(dim=1) / denom
-        t_glob = F.normalize(self.t_glob_proj(mean_h), dim=-1)
-        t_tok = F.normalize(self.t_tok_proj(h), dim=-1)
+        t_glob = F.normalize(self.t_glob_proj(mean_h).float(), dim=-1)
+        t_tok = F.normalize(self.t_tok_proj(h).float(), dim=-1)
         # Exclude [CLS] (pos 0) from token-level MaxSim when sequence has >2 tokens so content words drive alignment
         tok_mask = am.clone()
         if tok_mask.shape[1] > 2:
@@ -231,14 +273,24 @@ class MotionTextMatcherV2(nn.Module):
         xy_mask: torch.Tensor,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
+        *,
+        mask_near_dup_texts: bool = True,
     ) -> torch.Tensor:
         m_glob, m_seg, seg_mask = self.encode_motion(xy, xy_mask)
         t_glob, t_tok, tok_mask = self.encode_text(input_ids, attention_mask)
         sim = self.similarity_matrix(m_glob, m_seg, seg_mask, t_glob, t_tok, tok_mask)
         scale = self.logit_scale.exp().clamp(4.0, 40.0)
         logits = scale * sim
+        if mask_near_dup_texts:
+            with torch.no_grad():
+                dup = (t_glob @ t_glob.T) > 0.96
+                dup.fill_diagonal_(False)
+            logits_m2t = logits.masked_fill(dup, -1e4)
+            logits_t2m = logits.T.masked_fill(dup, -1e4)
+        else:
+            logits_m2t, logits_t2m = logits, logits.T
         labels = torch.arange(len(xy), device=xy.device)
-        return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.T, labels))
+        return 0.5 * (F.cross_entropy(logits_m2t, labels) + F.cross_entropy(logits_t2m, labels))
 
 
 def save_matcher_checkpoint(
@@ -251,11 +303,13 @@ def save_matcher_checkpoint(
     tok_dir = out_dir / "text_tokenizer"
     tokenizer.save_pretrained(str(tok_dir))
     payload = {
-        "schema": "asl_puppet.motion_text_matcher.v2",
+        "schema": "asl_puppet.motion_text_matcher.v4" if model.feature_version == "v4" else "asl_puppet.motion_text_matcher.v2",
         "text_model_name": model.text_model_name,
         "motion_arch": model.motion_arch,
         "embed_dim": model.embed_dim,
         "hidden_dim": model.hidden_dim,
+        "feature_version": model.feature_version,
+        "fixed_len": model.fixed_len,
         "text_config_dict": model.text_encoder.config.to_dict(),
         "state_dict": model.state_dict(),
         "meta": extra_meta or {},
@@ -275,6 +329,8 @@ def load_matcher_checkpoint(ckpt_dir: str | Path, device: torch.device) -> tuple
         motion_arch=ckpt["motion_arch"],
         embed_dim=ckpt["embed_dim"],
         hidden_dim=ckpt["hidden_dim"],
+        feature_version=ckpt.get("feature_version", "v3"),
+        fixed_len=int(ckpt.get("fixed_len", 96)),
         from_pretrained_text=False,
         text_config_dict=ckpt["text_config_dict"],
     ).to(device).eval()
@@ -298,8 +354,8 @@ def encode_corpus(
     device = next(model.parameters()).device
     n = min(len(texts), len(xys))
     mg_l, ms_l, sm_l, tg_l, tt_l, tm_l = [], [], [], [], [], []
-    # Fixed segment length matching fixed_len=96 // 4 = 24
-    seg_len = 24
+    # Fixed segment length matching fixed_len // 4 (24 for v2/v3, 32 for v4)
+    seg_len = max(1, getattr(model, "fixed_len", 96) // 4)
 
     for s in range(0, n, batch_size):
         e = min(s + batch_size, n)
