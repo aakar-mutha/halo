@@ -860,7 +860,7 @@ def train_asl_span_v2(
 
     api = HfApi(token=tok_hf)
     if hasattr(api, "update_repo_settings"):
-        api.update_repo_settings(repo_id=DATA_REPO, repo_type="dataset", private=False)
+        api.update_repo_settings(repo_id=DATA_REPO, repo_type="dataset", private=True)
     api.upload_folder(
         folder_path=str(out_dir),
         path_in_repo="eval/asl_span_v2",

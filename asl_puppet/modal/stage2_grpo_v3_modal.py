@@ -26,6 +26,7 @@ import random
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from collections import Counter, defaultdict
@@ -58,7 +59,7 @@ vllm_image = (
         "ln -sf $(which python3) /usr/local/bin/python",
         "pip install --no-cache-dir pyarrow scipy huggingface_hub datasets",
     )
-    .env({"PYTHONPATH": "/root:/workspace", "HF_HUB_ENABLE_HF_TRANSFER": "0", "HF_HOME": "/mnt/halo/hf"})
+    .env({"PYTHONPATH": "/root:/workspace", "HF_HUB_ENABLE_HF_TRANSFER": "0", "HF_HOME": "/mnt/halo/hf", "VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
     .add_local_dir(str(_REPO_ASL_PUPPET), remote_path="/root/asl_puppet")
 )
 
@@ -144,14 +145,12 @@ def generate_grpo_v3_rollouts_vllm(
     n_gsm8k: int = 50,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Generate K=8 diverse rollouts on 1,600 strictly non-leaking multi-corpus prompts using vLLM on 1x L40S."""
+    """Generate K=8 diverse rollouts on 1,600 strictly non-leaking multi-corpus prompts using clean subprocess vLLM on 1x L40S."""
     import numpy as np
     import pyarrow.parquet as pq
     import torch
     from datasets import load_dataset
     from huggingface_hub import snapshot_download
-    from transformers import AutoTokenizer
-    from vllm import LLM, SamplingParams
 
     from asl_puppet.eval.eval_intelligibility import (
         prompt_fluent_sentence,
@@ -168,11 +167,10 @@ def generate_grpo_v3_rollouts_vllm(
     data_vol.reload()
     halo_vol.reload()
     tok_hf = _get_hf_token()
-    device = torch.device("cuda")
 
     # Resolve model path (latest local checkpoint-* if present, else PUBLIC HF SFT v3 repo)
     mdl = _resolve_latest_ckpt(model_path, SFT_V3_HUB)
-    print(f"[grpo_v3_gen] Generating K={k_rollouts} rollouts from {mdl}", flush=True)
+    print(f"[grpo_v3_gen] Generating K={k_rollouts} rollouts from {mdl} (clean subprocess vLLM)", flush=True)
 
     # 1. Build global forbidden eval sentence index (100% zero leakage!)
     snap = Path(
@@ -262,6 +260,7 @@ def generate_grpo_v3_rollouts_vllm(
                         "kind": "isolated",
                         "corpus": src,
                         "gloss": g,
+                        "expected_frames": int(len(c["xy"])),
                         "prompt": prompt_isolated_sign(g),
                         "sampling": "iso",
                     }
@@ -319,32 +318,56 @@ def generate_grpo_v3_rollouts_vllm(
     del fsq
     print(f"[grpo_v3_gen] Prepared {len(items):,} prompts | Breakdown={dict(Counter(x['kind'] for x in items))}", flush=True)
 
-    # 2. Run fast vLLM K=8 batched generation on 1x L40S
-    tok = AutoTokenizer.from_pretrained(mdl, trust_remote_code=True)
-    llm = LLM(model=mdl, dtype="bfloat16", max_model_len=4096, trust_remote_code=True)
-
+    # 2. Run fast vLLM K=8 batched generation in a CLEAN subprocess (avoids in-process CUDA/pyarrow hang!)
     sp_cfg = {
         "fluent": {"temperature": 0.88, "top_p": 0.94, "repetition_penalty": 1.06, "max_tokens": 650},
         "iso": {"temperature": 0.80, "top_p": 0.94, "repetition_penalty": 1.08, "max_tokens": 360},
         "rev": {"temperature": 0.65, "top_p": 0.94, "repetition_penalty": 1.0, "max_tokens": 160},
     }
 
-    # IMPORTANT: vLLM v0.32.0 V1 EngineCore deadlocks on Mistral3ForConditionalGeneration when SamplingParams(n>1).
-    # Replicating prompts with n=1 + distinct seeds avoids the bug while keeping full KV prefix caching!
+    groups_payload: list[dict[str, Any]] = []
+    group_idxs: dict[str, list[int]] = {}
     for sp_key, cfg in sp_cfg.items():
         idxs = [i for i, it in enumerate(items) if it["sampling"] == sp_key]
         if not idxs:
             continue
-        rendered = [tok.apply_chat_template(items[i]["prompt"], tokenize=False, add_generation_prompt=True) for i in idxs]
-        exp_prompts = [p for p in rendered for _ in range(k_rollouts)]
-        exp_sps = [
-            SamplingParams(n=1, seed=seed + r * 1009 + ki, **cfg)
-            for ki in range(len(rendered))
-            for r in range(k_rollouts)
-        ]
-        outs = llm.generate(exp_prompts, exp_sps)
+        group_idxs[sp_key] = idxs
+        groups_payload.append(
+            {
+                "name": sp_key,
+                "prompts": [items[i]["prompt"] for i in idxs],
+                "k": k_rollouts,
+                "sampling": cfg,
+            }
+        )
+
+    groups_json = Path("/tmp/grpo_v3_vllm_groups.json")
+    outs_json = Path("/tmp/grpo_v3_vllm_outs.json")
+    groups_json.write_text(json.dumps(groups_payload), encoding="utf-8")
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "asl_puppet.eval.run_vllm_batch",
+        "--model",
+        mdl,
+        "--groups-json",
+        str(groups_json),
+        "--out-json",
+        str(outs_json),
+        "--seed",
+        str(seed),
+    ]
+    print(f"[grpo_v3_gen] Running subprocess vLLM: {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"run_vllm_batch failed with exit code {proc.returncode}")
+
+    vllm_outs = json.loads(outs_json.read_text(encoding="utf-8"))
+    for sp_key, idxs in group_idxs.items():
+        comps_list = vllm_outs[sp_key]
         for j, i in enumerate(idxs):
-            items[i]["completions"] = [outs[j * k_rollouts + r].outputs[0].text.strip() for r in range(k_rollouts)]
+            items[i]["completions"] = comps_list[j]
         print(f"[grpo_v3_gen] Group '{sp_key}': {len(idxs)} x K={k_rollouts} DONE", flush=True)
 
     out_path = Path("/vol/eval/grpo_v3_raw_rollouts.jsonl")
@@ -487,10 +510,15 @@ def score_grpo_v3_and_push(
         return rews
 
     @torch.no_grad()
-    def _score_isolated_group(gloss: str, completions: list[str]) -> list[float]:
+    def _score_isolated_group(gloss: str, expected_frames: float, completions: list[str]) -> list[float]:
         tid = g2i.get(gloss.upper(), norm2i.get(normalize_gloss_key(gloss)))
         rews = []
         for comp in completions:
+            # Strict closing-tag gate: unclosed looping completions receive 0.0 reward!
+            clean_stop = 1.0 if "</sign>" in (comp or "").lower() else 0.0
+            if clean_stop == 0.0:
+                rews.append(0.0)
+                continue
             entries, merged, _ = fsq.parse_interleaved_signs(comp)
             codes = merged if len(merged["torso"]) >= 2 else fsq.text_to_codes(comp)[0]
             if len(codes["torso"]) < 2 or tid is None:
@@ -511,7 +539,15 @@ def score_grpo_v3_and_push(
             rk = 1.0 if tid == top10[0] else (0.65 if tid in top10[:5] else (0.35 if tid in top10 else 0.0))
             pa = score_plan_adherence(entries[0]["plan"] if entries else "", xy)["plan_match_acc"]
             af = _anti_freeze(codes)
-            r = (0.40 * p_t + 0.30 * rk + 0.15 * lp_n + 0.15 * pa) * (0.5 + 0.5 * af)
+            # Same tightened two-sided duration guard [0.75x, 1.30x] as fluent so looping past 48 frames is crushed!
+            ratio = len(xy) / max(float(expected_frames), 6.0)
+            if 0.75 <= ratio <= 1.30:
+                dur_pen = 1.0
+            elif ratio < 0.75:
+                dur_pen = float(np.exp(-3.0 * (0.75 - ratio)))
+            else:
+                dur_pen = float(np.exp(-2.2 * (ratio - 1.30)))
+            r = (0.40 * p_t + 0.30 * rk + 0.15 * lp_n + 0.15 * pa) * dur_pen * clean_stop * (0.5 + 0.5 * af)
             rews.append(round(float(np.clip(r, 0.0, 1.0)), 5))
         return rews
 
@@ -543,7 +579,7 @@ def score_grpo_v3_and_push(
             base_r = _score_fluent_group(f_ptr, comps)
             f_ptr += 1
         elif kind == "isolated":
-            base_r = _score_isolated_group(rec["gloss"], comps)
+            base_r = _score_isolated_group(rec["gloss"], float(rec.get("expected_frames", 24.0)), comps)
         elif kind == "reverse_iso":
             tg_k = normalize_gloss_key(rec["gloss"])
             base_r = []

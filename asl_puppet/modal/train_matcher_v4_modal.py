@@ -562,7 +562,7 @@ def train_and_verify_matcher_v4(
     if push_to_hub:
         api = HfApi(token=tok_hf)
         if hasattr(api, "update_repo_settings"):
-            api.update_repo_settings(repo_id=DATA_REPO, repo_type="dataset", private=False)
+            api.update_repo_settings(repo_id=DATA_REPO, repo_type="dataset", private=True)
         h2s_r1 = benchmarks["how2sign_val_v2"]["len_matched_32"]["r1"]
         oa_r1 = benchmarks["openasl_test_unseen"]["len_matched_32"]["r1"]
         api.upload_folder(

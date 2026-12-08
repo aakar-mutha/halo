@@ -35,7 +35,7 @@ eval_image = (
         "ln -sf $(which python3) /usr/local/bin/python",
         "pip install --no-cache-dir pyarrow scipy huggingface_hub",
     )
-    .env({"PYTHONPATH": "/root:/workspace", "HF_HUB_ENABLE_HF_TRANSFER": "0", "HF_HOME": "/mnt/halo/hf"})
+    .env({"PYTHONPATH": "/root:/workspace", "HF_HUB_ENABLE_HF_TRANSFER": "0", "HF_HOME": "/mnt/halo/hf", "VLLM_WORKER_MULTIPROC_METHOD": "spawn"})
     .add_local_dir(str(_REPO_ASL_PUPPET), remote_path="/root/asl_puppet")
 )
 
@@ -63,7 +63,7 @@ def publish_eval_sets_to_hf() -> dict[str, Any]:
     tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     api = HfApi(token=tok)
     if hasattr(api, "update_repo_settings"):
-        api.update_repo_settings(repo_id=DATA_REPO, repo_type="dataset", private=False)
+        api.update_repo_settings(repo_id=DATA_REPO, repo_type="dataset", private=True)
 
     mapping = [
         ("/vol/mogloss/openasl/test_unseen", "eval_sets/openasl_test_unseen"),
@@ -134,6 +134,36 @@ def push_checkpoint_to_public_hf(
 
 
 @app.function(
+    image=cpu_image,
+    cpu=2,
+    memory=4096,
+    timeout=300,
+    secrets=[hf_secret],
+)
+def set_repo_privacy(repo_id: str, repo_type: str = "dataset", private: bool = True) -> dict[str, Any]:
+    """Set HF repo visibility cleanly and verify authenticated read access still works."""
+    from huggingface_hub import HfApi
+
+    tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if not tok:
+        raise RuntimeError("Missing HF_TOKEN in huggingface-secret.")
+    api = HfApi(token=tok)
+    if hasattr(api, "update_repo_settings"):
+        api.update_repo_settings(repo_id=repo_id, repo_type=repo_type, private=private)
+    elif hasattr(api, "update_repo_visibility"):
+        api.update_repo_visibility(repo_id=repo_id, private=private, repo_type=repo_type)
+    info = api.repo_info(repo_id=repo_id, repo_type=repo_type)
+    files_sample = api.list_repo_files(repo_id=repo_id, repo_type=repo_type)[:5]
+    return {
+        "repo_id": repo_id,
+        "repo_type": repo_type,
+        "private": bool(getattr(info, "private", False)),
+        "auth_read_ok": len(files_sample) > 0,
+        "sample_files": files_sample,
+    }
+
+
+@app.function(
     image=eval_image,
     gpu="L40S",
     cpu=8,
@@ -185,6 +215,50 @@ def run_eval_v3(
     summary = json.loads((out_dir / "intelligibility_v3_summary.json").read_text(encoding="utf-8"))
     summary["modal_elapsed_sec"] = round(time.time() - t0, 1)
     return summary
+
+
+@app.function(
+    image=eval_image,
+    gpu="L40S",
+    cpu=8,
+    memory=65536,
+    timeout=2400,
+    volumes={"/vol": data_vol, "/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+)
+def run_step3_diagnostics(
+    model: str = "/mnt/halo/checkpoints/sft-v3-ministral3-8b-asl-multicorpus/checkpoint-875",
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run Step 3 cheap diagnostics (3a, 3b, 3c) on `1x L40S` using clean subprocess vLLM."""
+    data_vol.reload()
+    halo_vol.reload()
+    t0 = time.time()
+    out_json = Path("/vol/eval/step3_diagnostics_report.json")
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "-m",
+        "asl_puppet.eval.run_sft_v3_diagnostics",
+        "--model",
+        model,
+        "--mogloss-dir",
+        "/vol/mogloss",
+        "--vol-root",
+        "/vol",
+        "--seed",
+        str(seed),
+        "--out-json",
+        str(out_json),
+    ]
+    print(f"[step3_diag] Running: {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"run_sft_v3_diagnostics failed with exit code {proc.returncode}")
+    data_vol.commit()
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    report["modal_elapsed_sec"] = round(time.time() - t0, 1)
+    return report
 
 
 @app.function(
