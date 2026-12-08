@@ -264,6 +264,59 @@ def run_step3_diagnostics(
 @app.function(
     image=eval_image,
     gpu="L40S",
+    cpu=8,
+    memory=65536,
+    timeout=3600,
+    volumes={"/vol": data_vol, "/mnt/halo": halo_vol},
+    secrets=[hf_secret],
+)
+def run_grpo_gate_diagnostics(
+    model: str = "/mnt/halo/checkpoints/sft-v3-ministral3-8b-asl-multicorpus/checkpoint-875",
+    n_test_per_corpus: int = 256,
+    k_rollouts: int = 8,
+    seed: int = 42,
+    reuse_cache: bool = False,
+) -> dict[str, Any]:
+    """Run Diagnostics A (Best-of-8 transfer) & B (3c spread decomposition) on `1x L40S`."""
+    data_vol.reload()
+    halo_vol.reload()
+    t0 = time.time()
+    out_json = Path("/vol/eval/diag_ab_grpo_gate_report.json")
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "-m",
+        "asl_puppet.eval.run_grpo_gate_diagnostics",
+        "--model",
+        model,
+        "--mogloss-dir",
+        "/vol/mogloss",
+        "--vol-root",
+        "/vol",
+        "--n-test-per-corpus",
+        str(n_test_per_corpus),
+        "--k-rollouts",
+        str(k_rollouts),
+        "--seed",
+        str(seed),
+        "--out-json",
+        str(out_json),
+    ]
+    if reuse_cache:
+        cmd.append("--reuse-cache")
+    print(f"[diag_ab] Running: {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"run_grpo_gate_diagnostics failed with exit code {proc.returncode}")
+    data_vol.commit()
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    report["modal_elapsed_sec"] = round(time.time() - t0, 1)
+    return report
+
+
+@app.function(
+    image=eval_image,
+    gpu="L40S",
     cpu=4,
     memory=32768,
     timeout=900,
