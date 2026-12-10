@@ -144,6 +144,191 @@ def parse_asl_program(text: str) -> tuple[list[SignDirective], list[NMMSpan]]:
     return signs, spans
 
 
+# Clean anatomical resting right-hand template [21, 2] (wrist at (0,0), palm ~0.24, fingers gently relaxed downward)
+_CLEAN_REST_RHAND_LOC = np.array(
+    [
+        [0.000, 0.000],  # 0 wrist
+        [0.055, 0.045], [0.095, 0.100], [0.115, 0.155], [0.120, 0.205],  # 1..4 thumb
+        [0.045, 0.155], [0.050, 0.225], [0.048, 0.275], [0.042, 0.315],  # 5..8 index
+        [0.010, 0.165], [0.012, 0.240], [0.010, 0.295], [0.006, 0.340],  # 9..12 middle
+        [-0.025, 0.155], [-0.026, 0.225], [-0.026, 0.275], [-0.026, 0.315],  # 13..16 ring
+        [-0.058, 0.135], [-0.062, 0.195], [-0.062, 0.238], [-0.060, 0.272],  # 17..20 pinky
+    ],
+    dtype=np.float32,
+)
+_CLEAN_REST_LHAND_LOC = _CLEAN_REST_RHAND_LOC.copy()
+_CLEAN_REST_LHAND_LOC[:, 0] *= -1.0
+
+_FINGER_CHAINS: tuple[tuple[int, int, int, int], ...] = (
+    (1, 2, 3, 4),      # thumb
+    (5, 6, 7, 8),      # index
+    (9, 10, 11, 12),   # middle
+    (13, 14, 15, 16),  # ring
+    (17, 18, 19, 20),  # pinky
+)
+_MAX_FINGER_SEG = 0.145  # max anatomical finger bone length in shoulder-width units
+_MAX_MCP_DIST = 0.34     # max wrist-to-MCP distance in shoulder-width units
+_TARGET_PALM_LEN = 0.26  # canonical palm length (matches How2Sign real median ~0.27-0.28)
+
+
+def _clamp_hand_bones(h_loc: np.ndarray) -> np.ndarray:
+    """Enforce anatomical bone-length ceilings on a wrist-local hand [T, 21, 2] without altering handshape angles."""
+    out = h_loc.copy()
+    out[:, 0, :] = 0.0  # wrist root always at origin
+    for chain in _FINGER_CHAINS:
+        # Clamp wrist -> MCP / CMC
+        b0 = chain[0]
+        v0 = out[:, b0] - out[:, 0]
+        d0 = np.linalg.norm(v0, axis=-1, keepdims=True)
+        lim0 = _MAX_MCP_DIST if b0 != 1 else 0.18
+        too_long0 = d0 > lim0
+        if too_long0.any():
+            scale0 = np.where(too_long0, lim0 / np.maximum(d0, 1e-6), 1.0)
+            delta0 = v0 * (scale0 - 1.0)
+            for j in chain:
+                out[:, j] += delta0
+        # Clamp each sequential phalanx segment preserving direction
+        for k in range(3):
+            p_idx, c_idx = chain[k], chain[k + 1]
+            seg = out[:, c_idx] - out[:, p_idx]
+            d = np.linalg.norm(seg, axis=-1, keepdims=True)
+            too_long = d > _MAX_FINGER_SEG
+            if too_long.any():
+                scale = np.where(too_long, _MAX_FINGER_SEG / np.maximum(d, 1e-6), 1.0)
+                delta = seg * (scale - 1.0)
+                for j in chain[k + 1 :]:
+                    out[:, j] += delta
+    return out
+
+
+def _clean_hand_sequence(
+    raw_hand: np.ndarray,
+    *,
+    fallback_hand_loc: np.ndarray,
+    target_palm: float = _TARGET_PALM_LEN,
+) -> np.ndarray:
+    """Extract wrist-local hand sequence [T, 21, 2], normalize scale once per clip, repair dropped frames, and clamp bones."""
+    t_len = len(raw_hand)
+    h_loc = (raw_hand - raw_hand[:, 0:1, :]).astype(np.float32)
+
+    palm = np.linalg.norm(h_loc[:, 9] - h_loc[:, 0], axis=-1)
+    # Compute max finger segment per frame to spot tracking glitches
+    fmax = np.zeros((t_len,), dtype=np.float32)
+    for chain in _FINGER_CHAINS:
+        for k in range(3):
+            d = np.linalg.norm(h_loc[:, chain[k + 1]] - h_loc[:, chain[k]], axis=-1)
+            fmax = np.maximum(fmax, d)
+
+    good = (palm >= 0.08) & (palm <= 0.45) & (fmax <= 0.22) & np.isfinite(h_loc).all(axis=(1, 2))
+    if not good.any():
+        return np.repeat(fallback_hand_loc[None], t_len, axis=0).astype(np.float32)
+
+    # Uniformly normalize this signer's hand size to canonical puppet palm scale (once per clip -> preserves foreshortening!)
+    med_palm = float(np.median(palm[good]))
+    scale = float(np.clip(target_palm / max(med_palm, 1e-4), 0.55, 1.65))
+    h_loc = h_loc * scale
+
+    # Repair isolated glitch frames by nearest-clean interpolation (prevents collapse through 0!)
+    if not good.all():
+        good_idx = np.where(good)[0]
+        for t in range(t_len):
+            if good[t]:
+                continue
+            pos = int(np.searchsorted(good_idx, t))
+            if pos == 0:
+                h_loc[t] = h_loc[good_idx[0]]
+            elif pos >= len(good_idx):
+                h_loc[t] = h_loc[good_idx[-1]]
+            else:
+                i0, i1 = int(good_idx[pos - 1]), int(good_idx[pos])
+                alpha = float(t - i0) / float(max(i1 - i0, 1))
+                h_loc[t] = (1.0 - alpha) * h_loc[i0] + alpha * h_loc[i1]
+
+    return _clamp_hand_bones(h_loc)
+
+
+def retarget_clip_to_single_identity(
+    xy: np.ndarray,
+    template_frame: np.ndarray,
+    *,
+    target_palm: float = _TARGET_PALM_LEN,
+) -> np.ndarray:
+    """Retarget any signer's canonical clip [T, 123, 2] onto ONE fixed-proportion puppet identity.
+
+    Guarantees:
+      - Zero body shape morphing across signs (shoulders, hips, head scale stay locked to template_frame).
+      - Preserves exact ASL sign locations (wrist coords normalized to canonical shoulder-width/mid-shoulder).
+      - Preserves natural subtle head/torso motion and facial expression deltas.
+      - Zero hand-wrist detachment (`hand[0] == body_wrist`) and zero finger stretching.
+    """
+    t_len = len(xy)
+    if t_len == 0:
+        return xy.astype(np.float32)
+
+    out = np.repeat(template_frame[None], t_len, axis=0).astype(np.float32)
+
+    # Source canonical shoulder center & width (robust median across clip)
+    src_lsh = xy[:, IDX_LSHOULDER]
+    src_rsh = xy[:, IDX_RSHOULDER]
+    src_sh_mid_t = 0.5 * (src_lsh + src_rsh)  # [T, 2]
+    src_sh_mid = np.median(src_sh_mid_t, axis=0)  # [2]
+    src_sh_w_t = np.linalg.norm(src_lsh - src_rsh, axis=-1)
+    src_sh_w = float(np.clip(np.median(src_sh_w_t), 0.55, 1.50))
+
+    tpl_sh_mid = 0.5 * (template_frame[IDX_LSHOULDER] + template_frame[IDX_RSHOULDER])
+    tpl_sh_w = float(max(np.linalg.norm(template_frame[IDX_LSHOULDER] - template_frame[IDX_RSHOULDER]), 0.5))
+    body_scale = tpl_sh_w / src_sh_w
+
+    # 1. Subtle natural head/torso sway transferred as bounded delta onto fixed single-identity torso
+    src_nose = xy[:, IDX_NOSE]
+    d_head = (src_nose - np.median(src_nose, axis=0)) * body_scale
+    d_head[:, 0] = np.clip(d_head[:, 0], -0.10, 0.10)
+    d_head[:, 1] = np.clip(d_head[:, 1], -0.06, 0.06)
+
+    for j in (0, 1, 2, 3, 4):  # nose, eyes, ears
+        out[:, j] += d_head
+    for j in (IDX_LSHOULDER, IDX_RSHOULDER):
+        out[:, j] += 0.25 * d_head
+
+    # 2. Transfer facial expression deltas (brows + mouth) scaled by inter-ocular distance onto template face
+    tpl_face_loc = template_frame[SLICE_FACE] - template_frame[IDX_NOSE : IDX_NOSE + 1]
+    tpl_iod = float(max(np.linalg.norm(tpl_face_loc[42:48].mean(0) - tpl_face_loc[36:42].mean(0)), 0.05))
+    src_face_loc = xy[:, SLICE_FACE] - xy[:, IDX_NOSE : IDX_NOSE + 1]
+    src_iod = float(max(np.median(np.linalg.norm(src_face_loc[:, 42:48].mean(1) - src_face_loc[:, 36:42].mean(1), axis=-1)), 0.04))
+    face_delta = (src_face_loc - np.median(src_face_loc, axis=0, keepdims=True)) * (tpl_iod / src_iod)
+    face_delta = np.clip(face_delta, -0.08, 0.08)
+    # Only transfer dynamic brow (17..26) & mouth (48..67) expression; keep jaw/eye identity locked!
+    expr_mask = np.zeros((68, 1), dtype=np.float32)
+    expr_mask[17:27] = 1.0
+    expr_mask[48:68] = 1.0
+    out[:, SLICE_FACE] = out[:, IDX_NOSE : IDX_NOSE + 1] + tpl_face_loc[None] + face_delta * expr_mask[None]
+
+    # 3. Retarget elbows & wrists preserving exact ASL sign location relative to mid-shoulder & nose
+    for sh_idx, el_idx, wr_idx in ((IDX_LSHOULDER, IDX_LELBOW, IDX_LWRIST), (IDX_RSHOULDER, IDX_RELBOW, IDX_RWRIST)):
+        wr = tpl_sh_mid[None] + (xy[:, wr_idx] - src_sh_mid[None]) * body_scale
+        el = tpl_sh_mid[None] + (xy[:, el_idx] - src_sh_mid[None]) * body_scale
+        # Soft anatomical reach guard (prevents rubber-band arms while preserving natural 2D foreshortening)
+        sh = out[:, sh_idx]
+        v_se = el - sh
+        d_se = np.linalg.norm(v_se, axis=-1, keepdims=True)
+        el = sh + v_se * np.where(d_se > 0.92, 0.92 / np.maximum(d_se, 1e-6), 1.0)
+        v_ew = wr - el
+        d_ew = np.linalg.norm(v_ew, axis=-1, keepdims=True)
+        # If wrist is far from elbow, pull elbow slightly toward midpoint so arm stays connected
+        too_far = d_ew > 0.88
+        if too_far.any():
+            el = np.where(too_far, wr - v_ew * (0.88 / np.maximum(d_ew, 1e-6)), el)
+        out[:, el_idx] = el
+        out[:, wr_idx] = wr
+
+    # 4. Anatomically locked hands anchored STRICTLY to retargeted wrists (`gap == 0.000`)
+    lh_clean = _clean_hand_sequence(xy[:, SLICE_LHAND], fallback_hand_loc=_CLEAN_REST_LHAND_LOC, target_palm=target_palm)
+    rh_clean = _clean_hand_sequence(xy[:, SLICE_RHAND], fallback_hand_loc=_CLEAN_REST_RHAND_LOC, target_palm=target_palm)
+    out[:, SLICE_LHAND] = out[:, IDX_LWRIST : IDX_LWRIST + 1] + lh_clean
+    out[:, SLICE_RHAND] = out[:, IDX_RWRIST : IDX_RWRIST + 1] + rh_clean
+    return out
+
+
 def _quintic_ease(n: int) -> np.ndarray:
     """Minimum-jerk quintic Hermite profile s(u) = 10u^3 - 15u^4 + 6u^5 in (0, 1)."""
     u = np.linspace(0.0, 1.0, n + 2, dtype=np.float32)[1:-1]
@@ -225,8 +410,8 @@ def synthesize_fingerspelling_clip(
     letter_prototypes: dict[str, np.ndarray],
     template_frame: np.ndarray,
     *,
-    frames_per_letter: int = 4,
-    transition_frames: int = 2,
+    frames_per_letter: int = 3,
+    transition_frames: int = 1,
 ) -> np.ndarray:
     """Synthesize a crisp canonical 15 FPS fingerspelling clip [T, 123, 2] for any A-Z string."""
     letters = [ch for ch in (word or "").upper() if ch in letter_prototypes]
@@ -343,8 +528,11 @@ class SignComposerEngine:
         letter_prototypes: dict[str, np.ndarray],
         *,
         fps: float = 15.0,
+        template_frame: np.ndarray | None = None,
+        retarget_single_identity: bool = True,
     ) -> None:
         self.fps = float(fps)
+        self.retarget_single_identity = bool(retarget_single_identity)
         self.letter_prototypes = {k.upper(): np.asarray(v, dtype=np.float32) for k, v in letter_prototypes.items()}
         # Index both exact glosses and normalized (number-stripped) glosses
         self.sign_bank: dict[str, list[np.ndarray]] = {}
@@ -355,13 +543,23 @@ class SignComposerEngine:
             nk = normalize_gloss_key(gu)
             self.norm_bank.setdefault(nk, gu)
 
-        # Build a clean canonical template frame for fingerspelling from first available sign
-        first_clip = next(iter(self.sign_bank.values()))[0] if self.sign_bank else None
-        if first_clip is not None:
-            self.template_frame = first_clip[0].copy()
+        # Build ONE clean, symmetric canonical puppet template frame (never changes shape across signs!)
+        if template_frame is not None:
+            self.template_frame = np.asarray(template_frame, dtype=np.float32).copy()
         else:
-            self.template_frame = np.zeros((123, 2), dtype=np.float32)
-            self.template_frame[SLICE_BODY] = _NEUTRAL_BODY
+            first_clip = next(iter(self.sign_bank.values()))[0] if self.sign_bank else None
+            if first_clip is not None:
+                self.template_frame = np.median(first_clip, axis=0).astype(np.float32)
+            else:
+                self.template_frame = np.zeros((123, 2), dtype=np.float32)
+                self.template_frame[SLICE_BODY] = _NEUTRAL_BODY
+        # Enforce clean symmetric neutral shoulders/hips & exact wrist-anchored hands on the template
+        self.template_frame[IDX_LSHOULDER] = np.array([0.50, 0.00], dtype=np.float32)
+        self.template_frame[IDX_RSHOULDER] = np.array([-0.50, 0.00], dtype=np.float32)
+        self.template_frame[IDX_LHIP] = np.array([0.36, 1.25], dtype=np.float32)
+        self.template_frame[IDX_RHIP] = np.array([-0.36, 1.25], dtype=np.float32)
+        self.template_frame[SLICE_LHAND] = self.template_frame[IDX_LWRIST : IDX_LWRIST + 1] + _CLEAN_REST_LHAND_LOC
+        self.template_frame[SLICE_RHAND] = self.template_frame[IDX_RWRIST : IDX_RWRIST + 1] + _CLEAN_REST_RHAND_LOC
 
     def resolve_gloss(self, gloss: str) -> str | None:
         gu = (gloss or "").upper().strip()
@@ -394,7 +592,12 @@ class SignComposerEngine:
             if resolved is not None:
                 pool = self.sign_bank[resolved]
                 pick = int(rng.integers(0, len(pool))) if (rng is not None and len(pool) > 1) else 0
-                raw_clip = _time_warp_clip(pool[pick], d.dur_scale)
+                base_clip = (
+                    retarget_clip_to_single_identity(pool[pick], self.template_frame)
+                    if self.retarget_single_identity
+                    else pool[pick]
+                )
+                raw_clip = _time_warp_clip(base_clip, d.dur_scale)
                 raw_clip = _apply_space_and_intensity(raw_clip, space=d.space, intensity=d.intensity)
                 kind_used = "LEX"
                 gloss_used = resolved
@@ -419,7 +622,7 @@ class SignComposerEngine:
                     np.linalg.norm(prev_end[IDX_LWRIST] - next_start[IDX_LWRIST])
                     + np.linalg.norm(prev_end[IDX_RWRIST] - next_start[IDX_RWRIST])
                 )
-                n_trans = int(np.clip(round(2.0 + 2.5 * wrist_dist), 2, 6))
+                n_trans = int(np.clip(round(1.5 + 1.5 * wrist_dist), 2, 4))
                 trans = _blend_two_frames_kinematic(prev_end, next_start, n_trans)
                 pieces.append(trans)
                 cursor += len(trans)

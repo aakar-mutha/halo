@@ -512,6 +512,7 @@ def ingest_mogloss_tar(
     dataset: str,
     tar_relpath: str,
     ref_face_h_over_iod: float = 1.9061,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Stream one MoGloss `.tar`, restore aspect ratio (pooled by video_id), canonicalize, and save per-split Parquet."""
     import numpy as np
@@ -531,7 +532,7 @@ def ingest_mogloss_tar(
     vol.reload()
     tar_stem = Path(tar_relpath).stem  # e.g., openasl-00000
     done_marker = Path(VOL_MOUNT) / "mogloss" / dataset / "_done" / f"{tar_stem}.json"
-    if done_marker.exists():
+    if not force and done_marker.exists():
         return json.loads(done_marker.read_text(encoding="utf-8"))
 
     meta_dir = Path(VOL_MOUNT) / "mogloss" / "_meta"
@@ -770,19 +771,20 @@ def ingest_mogloss_tar(
 def orchestrate_mogloss_ingest(
     ds_list: list[str],
     ref_face_h_over_iod: float = 1.9061,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Server-side orchestrator so `--detach` survives local sleep/network drops."""
     t0 = time.time()
-    print(f"[orch] Preparing metadata for: {ds_list}", flush=True)
+    print(f"[orch] Preparing metadata for: {ds_list} (force={force})", flush=True)
     prep = prepare_mogloss_metadata.remote(ds_list)
     print(f"[orch] Metadata ready: {json.dumps(prep)}", flush=True)
 
     vol.reload()
     tar_lists = json.loads((Path(VOL_MOUNT) / "mogloss" / "_meta" / "tar_lists.json").read_text(encoding="utf-8"))
-    jobs: list[tuple[str, str, float]] = []
+    jobs: list[tuple[str, str, float, bool]] = []
     for ds in ds_list:
         for tpath in tar_lists.get(ds, []):
-            jobs.append((ds, tpath, float(ref_face_h_over_iod)))
+            jobs.append((ds, tpath, float(ref_face_h_over_iod), bool(force)))
 
     print(f"[orch] Launching {len(jobs)} tar workers (max_containers=16, ref_iod={ref_face_h_over_iod})...", flush=True)
     results = list(ingest_mogloss_tar.starmap(jobs, order_outputs=False))
@@ -825,6 +827,7 @@ def main(
     datasets: str = "",
     ref_face_h_over_iod: float = 1.9061,
     tokenizer_tag: str = "fsq_v6_full",
+    force: bool = False,
 ) -> None:
     if action == "calibrate":
         res = calibrate_and_check_fsq.remote(tokenizer_tag=tokenizer_tag)
@@ -837,7 +840,7 @@ def main(
         else:
             ds_list = list(TIER2_DATASETS if tier >= 2 else TIER1_DATASETS)
 
-        res = orchestrate_mogloss_ingest.remote(ds_list=ds_list, ref_face_h_over_iod=float(ref_face_h_over_iod))
+        res = orchestrate_mogloss_ingest.remote(ds_list=ds_list, ref_face_h_over_iod=float(ref_face_h_over_iod), force=force)
         print(json.dumps(res, indent=2))
         return
 

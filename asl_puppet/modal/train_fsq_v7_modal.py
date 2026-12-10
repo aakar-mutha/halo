@@ -121,6 +121,8 @@ def train_fsq_v7(
     hand_part_mult: float = 1.5,
     iso_repeat: int = 1,
     hand_4d_500: bool = False,
+    clean_corpora_only: bool = False,
+    resume: bool = False,
     seed: int = 42,
     tag: str = "fsq_v7_multicorpus",
 ) -> dict[str, Any]:
@@ -171,15 +173,23 @@ def train_fsq_v7(
 
     # 2. Load balanced native-RTMPose MoGloss train corpora + held-out val splits
     mg_root = Path(VOL_MOUNT) / "mogloss"
-    corpus_caps = [
-        ("openasl", max_per_cont_corpus),
-        ("youtube_asl", max_per_cont_corpus),
-        ("youtube_sl25_ase", max_per_cont_corpus // 2),
-        ("asl_stem_wiki", max_per_cont_corpus // 2),
-        ("asl_citizen", 45000),
-        ("wlasl2000_annotation_cut", 20000),
-        ("asl_signbank", 5000),
-    ]
+    if clean_corpora_only:
+        corpus_caps = [
+            ("openasl", max_per_cont_corpus),
+            ("asl_citizen", 45000),
+            ("wlasl2000_annotation_cut", 20000),
+            ("asl_signbank", 5000),
+        ]
+    else:
+        corpus_caps = [
+            ("openasl", max_per_cont_corpus),
+            ("youtube_asl", max_per_cont_corpus),
+            ("youtube_sl25_ase", max_per_cont_corpus // 2),
+            ("asl_stem_wiki", max_per_cont_corpus // 2),
+            ("asl_citizen", 45000),
+            ("wlasl2000_annotation_cut", 20000),
+            ("asl_signbank", 5000),
+        ]
     train_by_corpus: dict[str, list[dict[str, Any]]] = {"how2sign": h2s_train_clean}
     for name, cap in corpus_caps:
         clips = _load_capped_clips(mg_root / name / "train", max_clips=cap, seed=seed)
@@ -304,6 +314,15 @@ def train_fsq_v7(
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / "fsq_tokenizer.pt"
 
+    start_ep = 1
+    if resume and ckpt_path.exists():
+        prev = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(prev["state_dict"])
+        start_ep = int(prev.get("best_epoch", 1)) + 1
+        for _ in range(start_ep - 1):
+            sched.step()
+        print(f"[fsq_v7] Resumed {tag} from {ckpt_path} at epoch {start_ep}/{epochs} (lr={sched.get_last_lr()[0]:.2e})", flush=True)
+
     @torch.no_grad()
     def _eval_split(clips: list[dict[str, Any]], baselines: dict[str, Any]) -> tuple[dict[str, float], dict[str, Any]]:
         model.eval()
@@ -318,8 +337,8 @@ def train_fsq_v7(
         return metrics, gates
 
     best_score = 1e9
-    best_ep = 0
-    for ep in range(1, epochs + 1):
+    best_ep = max(0, start_ep - 1)
+    for ep in range(start_ep, epochs + 1):
         ep_t0 = time.time()
         model.train()
         loss_sum = 0.0
@@ -435,6 +454,28 @@ def train_fsq_v7(
 
 
 @app.local_entrypoint()
-def main(stride: int = 3, hidden_dim: int = 256, epochs: int = 40, tag: str = "fsq_v7_multicorpus") -> None:
-    res = train_fsq_v7.remote(stride=stride, hidden_dim=hidden_dim, epochs=epochs, tag=tag)
+def main(
+    stride: int = 3,
+    hidden_dim: int = 256,
+    epochs: int = 40,
+    hand_geom_weight: float = 0.0,
+    hand_part_mult: float = 1.5,
+    iso_repeat: int = 1,
+    hand_4d_500: bool = False,
+    clean_corpora_only: bool = False,
+    resume: bool = False,
+    tag: str = "fsq_v7_multicorpus",
+) -> None:
+    res = train_fsq_v7.remote(
+        stride=stride,
+        hidden_dim=hidden_dim,
+        epochs=epochs,
+        hand_geom_weight=hand_geom_weight,
+        hand_part_mult=hand_part_mult,
+        iso_repeat=iso_repeat,
+        hand_4d_500=hand_4d_500,
+        clean_corpora_only=clean_corpora_only,
+        resume=resume,
+        tag=tag,
+    )
     print(json.dumps(res, indent=2), flush=True)

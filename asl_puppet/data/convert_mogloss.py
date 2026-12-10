@@ -169,16 +169,18 @@ def _trim_isolated_rest_frames(
     med_sw = float(np.median(sh_w))
 
     lw, rw = kp133[:, 9], kp133[:, 10]
-    # Wrist velocity in shoulder-width units/frame
+    lw_ok = (sc133[:, 9] > 0.35) & ((np.abs(lw[:, 0]) + np.abs(lw[:, 1])) > 1e-4)
+    rw_ok = (sc133[:, 10] > 0.35) & ((np.abs(rw[:, 0]) + np.abs(rw[:, 1])) > 1e-4)
+    # Wrist velocity in shoulder-width units/frame (only across consecutive valid detections -> ignores (0,0) spikes!)
     vel = np.zeros(t_len, dtype=np.float32)
     if t_len >= 2:
-        vl = np.linalg.norm(np.diff(lw, axis=0), axis=-1)
-        vr = np.linalg.norm(np.diff(rw, axis=0), axis=-1)
+        vl = np.where(lw_ok[1:] & lw_ok[:-1], np.linalg.norm(np.diff(lw, axis=0), axis=-1), 0.0)
+        vr = np.where(rw_ok[1:] & rw_ok[:-1], np.linalg.norm(np.diff(rw, axis=0), axis=-1), 0.0)
         vel[1:] = np.maximum(vl, vr) / max(med_sw, 1e-4)
 
     # Elevated if either wrist is above 1.15 * shoulder_width below shoulders (y increases downward)
-    elev_l = (sc133[:, 9] > 0.25) & ((lw[:, 1] - sh_y) < 1.15 * med_sw)
-    elev_r = (sc133[:, 10] > 0.25) & ((rw[:, 1] - sh_y) < 1.15 * med_sw)
+    elev_l = lw_ok & ((lw[:, 1] - sh_y) < 1.15 * med_sw)
+    elev_r = rw_ok & ((rw[:, 1] - sh_y) < 1.15 * med_sw)
     active = (elev_l | elev_r) & (vel > 0.025)
     if not active.any():
         active = vel > 0.025
@@ -340,4 +342,14 @@ def clip_passes_quality_filter(
     )
     if best_hand < min_any_hand_valid:
         return False, "low_hand_valid"
+    # Anatomical hand integrity guard: reject any spiderweb finger stretch or detached hand
+    for sl, w_idx in ((slice(13, 34), 9), (slice(34, 55), 10)):
+        h = clip.xy[:, sl]
+        gap = float(np.linalg.norm(h[:, 0] - clip.xy[:, w_idx], axis=-1).max())
+        if gap > 0.08:
+            return False, "hand_wrist_detached"
+        for b in (1, 5, 9, 13, 17):
+            for k in range(3):
+                if float(np.linalg.norm(h[:, b + k + 1] - h[:, b + k], axis=-1).max()) > 0.28:
+                    return False, "hand_finger_stretch"
     return True, "ok"

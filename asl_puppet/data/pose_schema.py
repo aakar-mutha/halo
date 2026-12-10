@@ -135,6 +135,255 @@ def interpolate_low_confidence(
     return out_xy, out_conf
 
 
+# Clean anatomical resting right-hand template [21, 2] (wrist at (0,0), unit palm scale -> multiply by CANONICAL_HAND_SCALE * sw)
+_REST_RHAND_UNIT = np.array(
+    [
+        [0.000, 0.000],
+        [0.230, 0.190], [0.395, 0.415], [0.480, 0.645], [0.500, 0.855],
+        [0.190, 0.645], [0.210, 0.940], [0.200, 1.145], [0.175, 1.310],
+        [0.042, 0.690], [0.050, 1.000], [0.042, 1.230], [0.025, 1.415],
+        [-0.105, 0.645], [-0.110, 0.940], [-0.110, 1.145], [-0.110, 1.310],
+        [-0.240, 0.560], [-0.260, 0.810], [-0.260, 0.990], [-0.250, 1.135],
+    ],
+    dtype=np.float32,
+)
+_REST_LHAND_UNIT = _REST_RHAND_UNIT.copy()
+_REST_LHAND_UNIT[:, 0] *= -1.0
+
+_HAND_FINGER_CHAINS: tuple[tuple[int, int, int, int], ...] = (
+    (1, 2, 3, 4),
+    (5, 6, 7, 8),
+    (9, 10, 11, 12),
+    (13, 14, 15, 16),
+    (17, 18, 19, 20),
+)
+
+
+def _interpolate_hand_wrist_local(
+    hand_xy: np.ndarray,
+    hand_conf: np.ndarray,
+    own_wrist: np.ndarray,
+    other_wrist: np.ndarray,
+    shoulder_width: float,
+    rest_unit: np.ndarray,
+    *,
+    conf_thresh: float = 0.30,
+    max_gap: int = 8,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sanitize & interpolate one 21-pt hand strictly in WRIST-LOCAL coordinates.
+
+    Eliminates two major RTMPose/MoGloss failure modes:
+      1. Staggered leading/trailing per-finger dropouts freezing fingers at different global positions (spiderwebs).
+      2. Missing off-hand hallucinated onto the opposite signing wrist when the off-hand drops below frame.
+    Always returns `hand` anchored to `own_wrist` (`hand[:, 0] == own_wrist`).
+    """
+    t_len = hand_xy.shape[0]
+    sw = max(float(shoulder_width), 1e-3)
+    rest_loc = rest_unit * (CANONICAL_HAND_SCALE * sw)
+
+    nonzero = (np.abs(hand_xy[:, :, 0]) + np.abs(hand_xy[:, :, 1])) > 1e-4
+    pt_ok = (hand_conf >= conf_thresh) & nonzero & np.isfinite(hand_xy).all(axis=-1)
+
+    h_loc_raw = (hand_xy - hand_xy[:, 0:1, :]).astype(np.float32)
+    palm_len = np.linalg.norm(h_loc_raw[:, 9] - h_loc_raw[:, 0], axis=-1)
+
+    # Max finger segment length on each frame (checked only across pairs where both joints are confident)
+    fmax = np.zeros((t_len,), dtype=np.float32)
+    for ch in _HAND_FINGER_CHAINS:
+        for k in range(3):
+            p_i, c_i = ch[k], ch[k + 1]
+            pair_ok = pt_ok[:, p_i] & pt_ok[:, c_i]
+            d = np.linalg.norm(h_loc_raw[:, c_i] - h_loc_raw[:, p_i], axis=-1)
+            fmax = np.maximum(fmax, np.where(pair_ok, d, 0.0))
+
+    # Opposite-wrist snap detection: reject hand detections glued to the other wrist when wrists are apart
+    dist_own = np.linalg.norm(hand_xy[:, 0] - own_wrist, axis=-1)
+    dist_other = np.linalg.norm(hand_xy[:, 0] - other_wrist, axis=-1)
+    wrists_apart = np.linalg.norm(own_wrist - other_wrist, axis=-1) > 0.35 * sw
+    not_swapped = (dist_own <= 0.42 * sw) & (~wrists_apart | (dist_own <= 1.25 * dist_other))
+
+    # Whole-hand frame validity: wrist + mid-MCP + >=14/21 joints + not swapped + sane anatomy
+    n_valid_pts = pt_ok.sum(axis=1)
+    frame_ok = (
+        pt_ok[:, 0]
+        & pt_ok[:, 9]
+        & (n_valid_pts >= 14)
+        & not_swapped
+        & (palm_len >= 0.05 * sw)
+        & (palm_len <= 0.55 * sw)
+        & (fmax <= 0.24 * sw)
+    )
+
+    out_loc = np.repeat(rest_loc[None], t_len, axis=0).astype(np.float32)
+    out_conf = np.zeros((t_len, 21), dtype=np.float32)
+
+    if not frame_ok.any():
+        return own_wrist[:, None, :] + out_loc, out_conf
+
+    # On valid frames, copy raw wrist-local coords and repair any isolated missing finger joint in wrist-local space
+    valid_idx = np.flatnonzero(frame_ok)
+    loc_valid = h_loc_raw.copy()
+    conf_valid = hand_conf.copy()
+    loc_valid[:, 0, :] = 0.0
+
+    # Repair individual missing joints on valid frames via temporal wrist-local interpolation across valid frames
+    for j in range(1, 21):
+        vj = frame_ok & pt_ok[:, j]
+        if vj.all():
+            continue
+        if not vj.any():
+            loc_valid[:, j] = rest_loc[j]
+            conf_valid[:, j] = 0.0
+            continue
+        g_idx = np.flatnonzero(vj)
+        for t in valid_idx:
+            if vj[t]:
+                continue
+            pos = int(np.searchsorted(g_idx, t))
+            if pos == 0:
+                loc_valid[t, j] = loc_valid[g_idx[0], j]
+            elif pos >= len(g_idx):
+                loc_valid[t, j] = loc_valid[g_idx[-1], j]
+            else:
+                a, b = int(g_idx[pos - 1]), int(g_idx[pos])
+                alpha = float(t - a) / float(max(b - a, 1))
+                loc_valid[t, j] = (1.0 - alpha) * loc_valid[a, j] + alpha * loc_valid[b, j]
+            conf_valid[t, j] *= 0.5
+
+    # Soft anatomical bone-length ceiling on valid frames (prevents single-joint jitter spikes)
+    max_seg = 0.22 * sw
+    max_mcp = 0.42 * sw
+    for t in valid_idx:
+        for ch in _HAND_FINGER_CHAINS:
+            b0 = ch[0]
+            v0 = loc_valid[t, b0]
+            d0 = float(np.linalg.norm(v0))
+            lim0 = max_mcp if b0 != 1 else 0.24 * sw
+            if d0 > lim0:
+                delta0 = v0 * (lim0 / d0 - 1.0)
+                for jj in ch:
+                    loc_valid[t, jj] += delta0
+            for k in range(3):
+                p_i, c_i = ch[k], ch[k + 1]
+                seg = loc_valid[t, c_i] - loc_valid[t, p_i]
+                d = float(np.linalg.norm(seg))
+                if d > max_seg:
+                    delta = seg * (max_seg / d - 1.0)
+                    for jj in ch[k + 1 :]:
+                        loc_valid[t, jj] += delta
+
+    # Populate valid frames
+    for t in valid_idx:
+        out_loc[t] = loc_valid[t]
+        out_conf[t] = conf_valid[t]
+
+    # Leading gap: short (<= max_gap) -> hold first valid wrist-local hand; long -> clean resting hand (smoothly blended over last 3 frames)
+    first_g = int(valid_idx[0])
+    if first_g > 0:
+        if first_g <= max_gap:
+            out_loc[:first_g] = out_loc[first_g]
+            out_conf[:first_g] = out_conf[first_g] * 0.5
+        else:
+            blend_n = min(3, first_g)
+            out_loc[: first_g - blend_n] = rest_loc
+            w = np.linspace(0.0, 1.0, blend_n + 2, dtype=np.float32)[1:-1, None, None]
+            out_loc[first_g - blend_n : first_g] = (1.0 - w) * rest_loc[None] + w * out_loc[first_g : first_g + 1]
+
+    # Trailing gap: short -> hold last valid wrist-local hand; long -> clean resting hand (smoothly blended over first 3 frames)
+    last_g = int(valid_idx[-1])
+    tail_gap = t_len - 1 - last_g
+    if tail_gap > 0:
+        if tail_gap <= max_gap:
+            out_loc[last_g + 1 :] = out_loc[last_g]
+            out_conf[last_g + 1 :] = out_conf[last_g] * 0.5
+        else:
+            blend_n = min(3, tail_gap)
+            w = np.linspace(0.0, 1.0, blend_n + 2, dtype=np.float32)[1:-1, None, None]
+            out_loc[last_g + 1 : last_g + 1 + blend_n] = (1.0 - w) * out_loc[last_g : last_g + 1] + w * rest_loc[None]
+            out_loc[last_g + 1 + blend_n :] = rest_loc
+
+    # Interior gaps: <= max_gap -> smooth wrist-local interp; > max_gap -> resting hand with smooth 2-frame blends
+    for a, b in zip(valid_idx[:-1], valid_idx[1:], strict=True):
+        gap = int(b - a - 1)
+        if gap <= 0:
+            continue
+        if gap <= max_gap:
+            alpha = np.linspace(0.0, 1.0, gap + 2, dtype=np.float32)[1:-1, None, None]
+            out_loc[a + 1 : b] = (1.0 - alpha) * out_loc[a : a + 1] + alpha * out_loc[b : b + 1]
+            out_conf[a + 1 : b] = 0.5 * (out_conf[a : a + 1] + out_conf[b : b + 1]) * 0.7
+        else:
+            out_loc[a + 1 : b] = rest_loc
+            out_conf[a + 1 : b] = 0.0
+
+    return (own_wrist[:, None, :] + out_loc).astype(np.float32), out_conf.astype(np.float32)
+
+
+def sanitize_and_interpolate_wholebody(
+    xy: np.ndarray,
+    conf: np.ndarray,
+    *,
+    conf_thresh: float = 0.30,
+    max_gap: int = 8,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Anatomically safe WholeBody [T, 123, 2] interpolation: body global, face nose-local, hands wrist-local."""
+    out_xy = xy.astype(np.float32, copy=True)
+    out_conf = conf.astype(np.float32, copy=True)
+
+    # 1. Interpolate upper-body 13 pts first
+    body_xy, body_conf = interpolate_low_confidence(
+        out_xy[:, SLICE_BODY], out_conf[:, SLICE_BODY], conf_thresh=conf_thresh, max_gap=max_gap
+    )
+    out_xy[:, SLICE_BODY] = body_xy
+    out_conf[:, SLICE_BODY] = body_conf
+
+    # Estimate shoulder width for scale-invariant hand anatomy guards
+    l_sh = body_xy[:, IDX_LSHOULDER]
+    r_sh = body_xy[:, IDX_RSHOULDER]
+    sh_ok = (body_conf[:, IDX_LSHOULDER] >= conf_thresh) & (body_conf[:, IDX_RSHOULDER] >= conf_thresh)
+    sw_arr = np.linalg.norm(l_sh - r_sh, axis=-1)
+    sw = float(np.median(sw_arr[sh_ok])) if sh_ok.any() else float(np.median(sw_arr))
+    sw = max(sw, 1e-3)
+
+    # 2. Interpolate 68-pt face in nose-local coordinates (prevents face smear when head moves!)
+    face_raw = out_xy[:, SLICE_FACE]
+    face_conf = out_conf[:, SLICE_FACE]
+    nose_anchor = body_xy[:, IDX_NOSE : IDX_NOSE + 1]
+    # Use raw face nose tip (idx 30) when confident, else body nose
+    f30_ok = (face_conf[:, 30] >= conf_thresh) & ((np.abs(face_raw[:, 30, 0]) + np.abs(face_raw[:, 30, 1])) > 1e-4)
+    f_ref = np.where(f30_ok[:, None, None], face_raw[:, 30:31], nose_anchor)
+    face_loc_raw = face_raw - f_ref
+    face_loc, face_c_out = interpolate_low_confidence(face_loc_raw, face_conf, conf_thresh=conf_thresh, max_gap=max_gap)
+    out_xy[:, SLICE_FACE] = f_ref + face_loc
+    out_conf[:, SLICE_FACE] = face_c_out
+
+    # 3. Interpolate left & right hands strictly in wrist-local coords with swap & spiderweb guards
+    lh_xy, lh_c = _interpolate_hand_wrist_local(
+        out_xy[:, SLICE_LHAND],
+        out_conf[:, SLICE_LHAND],
+        own_wrist=body_xy[:, IDX_LWRIST],
+        other_wrist=body_xy[:, IDX_RWRIST],
+        shoulder_width=sw,
+        rest_unit=_REST_LHAND_UNIT,
+        conf_thresh=conf_thresh,
+        max_gap=max_gap,
+    )
+    rh_xy, rh_c = _interpolate_hand_wrist_local(
+        out_xy[:, SLICE_RHAND],
+        out_conf[:, SLICE_RHAND],
+        own_wrist=body_xy[:, IDX_RWRIST],
+        other_wrist=body_xy[:, IDX_LWRIST],
+        shoulder_width=sw,
+        rest_unit=_REST_RHAND_UNIT,
+        conf_thresh=conf_thresh,
+        max_gap=max_gap,
+    )
+    out_xy[:, SLICE_LHAND] = lh_xy
+    out_conf[:, SLICE_LHAND] = lh_c
+    out_xy[:, SLICE_RHAND] = rh_xy
+    out_conf[:, SLICE_RHAND] = rh_c
+    return out_xy, out_conf
+
+
 def _smoothing_alpha(cutoff_hz: np.ndarray | float, dt: float) -> np.ndarray | float:
     tau = 1.0 / (2.0 * math.pi * cutoff_hz)
     return 1.0 / (1.0 + tau / dt)
@@ -336,7 +585,7 @@ def canonicalize_wholebody_clip(
     raw_rhand_conf_p10 = float(np.percentile(conf[:, SLICE_RHAND], 10))
     raw_face_conf_p10 = float(np.percentile(conf[:, SLICE_FACE], 10))
 
-    xy, conf = interpolate_low_confidence(xy, conf, conf_thresh=conf_thresh, max_gap=max_gap)
+    xy, conf = sanitize_and_interpolate_wholebody(xy, conf, conf_thresh=conf_thresh, max_gap=max_gap)
 
     # Canonical clip-level torso origin and shoulder-width scale
     l_sh = xy[:, IDX_LSHOULDER]

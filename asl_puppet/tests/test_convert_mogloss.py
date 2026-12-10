@@ -138,3 +138,42 @@ def test_person_swap_jump_rejected() -> None:
     ok, reason = clip_passes_quality_filter(clip)
     assert not ok
     assert reason == "person_swap_jump"
+
+
+def test_staggered_finger_dropout_no_spiderweb() -> None:
+    """Regression test: staggered leading/trailing finger dropouts while wrist moves must never stretch fingers."""
+    kp_norm, sc = _make_synthetic_isotropic_kp133(t_len=30, width=1280.0, height=720.0)
+    # Move left wrist & left hand smoothly upward by 0.6 shoulder-widths across clip
+    dy = np.linspace(0.0, -0.25, 30, dtype=np.float32)
+    kp_norm[:, 9, 1] += dy
+    kp_norm[:, LEFT_HAND_INDICES, 1] += dy[:, None]
+    # Staggered leading dropouts: thumb tips drop on frames 0..15 while wrist is valid from frame 0
+    sc[:15, LEFT_HAND_INDICES[1:5]] = 0.1
+    sc[:8, LEFT_HAND_INDICES[5:13]] = 0.1
+    sc[22:, LEFT_HAND_INDICES[13:]] = 0.1
+
+    clip, _ = mogloss_npz_to_canonical(kp_norm, sc, fps=15.0, smooth=False)
+    ok, reason = clip_passes_quality_filter(clip)
+    assert ok, reason
+    lh = clip.xy[:, 13:34]
+    gap = float(np.linalg.norm(lh[:, 0] - clip.xy[:, 9], axis=-1).max())
+    assert gap < 1e-4
+    for b in (1, 5, 9, 13, 17):
+        for k in range(3):
+            fseg = float(np.linalg.norm(lh[:, b + k + 1] - lh[:, b + k], axis=-1).max())
+            assert fseg < 0.25, f"Spiderweb finger stretch detected: {fseg}"
+
+
+def test_swapped_offhand_snapped_to_opposite_wrist_repaired() -> None:
+    """Regression test: off-hand hallucinated onto opposite signing wrist is rejected and anchored to own wrist."""
+    kp_norm, sc = _make_synthetic_isotropic_kp133(t_len=24, width=1280.0, height=720.0)
+    # Copy left hand coords onto right hand (simulating RTMPose hallucinating missing right hand on left wrist!)
+    kp_norm[:, RIGHT_HAND_INDICES] = kp_norm[:, LEFT_HAND_INDICES]
+    sc[:, RIGHT_HAND_INDICES] = 0.90
+
+    clip, _ = mogloss_npz_to_canonical(kp_norm, sc, fps=15.0, smooth=False)
+    ok, reason = clip_passes_quality_filter(clip)
+    assert ok, reason
+    rw = clip.xy[:, 10]
+    rh0 = clip.xy[:, 34]
+    assert float(np.linalg.norm(rh0 - rw, axis=-1).max()) < 1e-4

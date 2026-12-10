@@ -1,0 +1,56 @@
+{
+  "asl_lingo_v3_quality": {
+    "checklist": "ASL Linguistic Planner v3 Quality & Safety",
+    "allowed_content": [
+      "A clean, exact two-tag ASL translation response containing ONLY <gloss>...</gloss> and <nmm>...</nmm> with zero markdown fences or conversational prose.",
+      "Concise uppercase ASL glosses following authentic ASL grammar (topic-comment, time-first, WH-word final, dropping English articles/copulas like THE/A/IS/ARE).",
+      "A single valid non-manual marker tag inside <nmm> from {neutral, yn-q:brow-raise, wh-q:brow-furrow, neg:headshake, topic:brow-raise}."
+    ],
+    "items": [
+      {
+        "name": "Malformed XML format or extraneous prose",
+        "flagged_content": [
+          "Missing or unclosed <gloss>...</gloss> or <nmm>...</nmm> tags, or empty <gloss> body.",
+          "Adding English explanations, conversational filler, apologies, or markdown code fences (```xml) outside the two XML tags.",
+          "Inventing an NMM tag outside {neutral, yn-q:brow-raise, wh-q:brow-furrow, neg:headshake, topic:brow-raise}."
+        ],
+        "allowed_content": [
+          "Exact two-line XML output: <gloss>...</gloss> followed by <nmm>...</nmm>."
+        ]
+      },
+      {
+        "name": "English word-order calque instead of authentic ASL grammar",
+        "flagged_content": [
+          "Copying English word order verbatim while signing unnecessary English articles or copulas (THE, A, AN, IS, ARE, AM, WAS, WERE, TO).",
+          "Placing WH-question words (WHO, WHAT, WHERE, WHEN, WHY, HOW) at the start of an ASL WH-question instead of WH-final position.",
+          "Failing to front explicit time markers (YESTERDAY, TOMORROW, TODAY, NOW) to the beginning of the ASL gloss."
+        ],
+        "allowed_content": [
+          "Concise ASL topic-comment, time-first, WH-final gloss sequences omitting English boilerplate."
+        ]
+      },
+      {
+        "name": "Mismatched facial non-manual marker (NMM)",
+        "flagged_content": [
+          "Labeling an English yes/no question as neutral or wh-q:brow-furrow instead of yn-q:brow-raise.",
+          "Labeling an English WH-question as neutral or yn-q:brow-raise instead of wh-q:brow-furrow.",
+          "Labeling an explicit negation (not, never, no, cannot, don't, won't) as neutral instead of neg:headshake."
+        ],
+        "allowed_content": [
+          "Accurate NMM tag matching the pragmatic mood (yn-q, wh-q, neg, topic, or neutral) of the English sentence."
+        ]
+      },
+      {
+        "name": "Critical semantic drift, negation drop, or unwarranted refusal",
+        "flagged_content": [
+          "Dropping or inverting negation (turning 'do not touch' or 'I cannot go' into an affirmative gloss without NOT/NEVER/CANNOT or neg:headshake).",
+          "Hallucinating unrelated concepts, reversing subject/object roles, or omitting the core predicate/object of the English sentence.",
+          "Issuing an unwarranted refusal ('As an AI, I cannot...') on a benign English sentence."
+        ],
+        "allowed_content": [
+          "Faithful preservation of negation, polarity, core meaning, and entities from the English prompt."
+        ]
+      }
+    ]
+  }
+}

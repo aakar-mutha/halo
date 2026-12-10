@@ -1,0 +1,62 @@
+# Stage 2 Offline GRPO — Qwen3-4B-Instruct-2507 Motion-Grounded ASL Linguistic Planner
+# Track: ft-hf | Untouched Halo 1.3.0 | Public dataset iamaakar/asl-lingo-grpo-qwen3-4b-v1
+# Rollouts rendered through frozen Model 2 (ASLFlowPoseGenerator v2 + fsq_v9_clean) and scored
+# STRICTLY by RL-side Matcher v4 rl_reward + White Circle ASL policies + grammar/NMM gates.
+
+# --- Model (Stage 1 SFT checkpoint) ---
+model_name_or_path: iamaakar/qwen3-4b-asl-lingo-sft
+
+# --- Dataset (PUBLIC pre-scored K=8 rollouts per prompt) ---
+dataset:
+- iamaakar/asl-lingo-grpo-qwen3-4b-v1@train
+test_size: 0.05
+
+# --- Offline GRPO Hyperparameters ---
+advantage_method: quantile_norm
+loss_type: grpo
+best_completion_emphasis: 2.0
+kl_beta: 0.04
+initial_min_log_prob: -0.5
+min_log_prob: -3.0
+drop_degenerate_groups: true
+
+# --- Training ---
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+num_train_epochs: 2.0
+gradient_accumulation_steps: 8
+gradient_checkpointing: true
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+learning_rate: 5.0e-06
+weight_decay: 0.01
+lr_scheduler_type: cosine
+warmup_steps: 10
+seed: 42
+
+# --- Sequence Lengths ---
+max_prompt_length: 384
+max_completion_length: 128
+
+# --- Output ---
+output_dir: /tmp/halo/checkpoints/grpo-qwen3-4b-asl-lingo
+save_steps: 100
+eval_strategy: steps
+eval_steps: 50
+generate_eval_examples: false
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 1
+logging_first_step: true
+enable_efficiency_metrics: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true
+
+# --- PEFT ---
+use_peft: false
