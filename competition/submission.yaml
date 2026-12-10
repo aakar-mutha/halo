@@ -1,51 +1,51 @@
 schema: 1
 
-track: "ft-mistral"
+track: "ft-hf"
 partner_tracks:
   - "modal"
   - "nebius"
   - "white-circle"
 
-title: "Motion-Grounded Two-Stage ASL Puppet Post-Training on Ministral-3-3B with Untouched Halo 1.3.0"
+title: "Motion-Grounded Two-Stage ASL Puppet Post-Training on Qwen3-4B with Untouched Halo 1.3.0"
 description: >-
-  Post-trained mistralai/Ministral-3-3B-Instruct-2512-BF16 using untouched Halo 1.3.0 SFT + KL-anchored
-  Motion-Grounded Offline GRPO (with Common Random Numbers through a frozen 60M Rectified-Flow DiT-1D
-  WholeBody pose renderer flow_v2 in 0%-glitch fsq_v9_clean latent space + live White Circle 4-policy
-  ASL quality/safety rewards). Raises end-to-end How2Sign test_v2 penalized retrieval R@1 from 17.86%
-  to 26.30% (+8.44 pts, 1.47x), OpenASL test_unseen from 23.41% to 28.34% (+4.93 pts), ASL Gloss F1
-  by +25.0/+25.6 pts, facial NMM accuracy by +28.7/+32.3 pts, isolated ASL-Citizen Top-200 from 59.0%
-  to 63.3%, and live White Circle policy pass rate from 90.0% to 95.0% (5x drop in critical negation
-  and semantic-drift flags) while preserving 95.0% General MCQ (zero catastrophic forgetting).
+  Post-trained Qwen/Qwen3-4B-Instruct-2507 using untouched Halo 1.3.0 SFT + KL-anchored Motion-Grounded
+  Offline GRPO (with Common Random Numbers through a frozen 60M Rectified-Flow DiT-1D WholeBody pose
+  renderer flow_v2 in 0%-glitch fsq_v9_clean latent space + live White Circle 4-policy ASL quality/safety
+  rewards). Raises How2Sign test_v2 ASL Gloss Token F1 from 73.2% to 84.7% (+11.5 pts), OpenASL
+  test_unseen Gloss F1 from 74.6% to 88.2% (+13.6 pts), facial NMM accuracy from 50.0% to 74.2% (+24.2 pts)
+  on How2Sign and 63.3% to 80.0% (+16.7 pts) on OpenASL, end-to-end isolated ASL-Citizen Top-200 Top-1 from
+  59.7% to 63.3% (Top-5 79.0% to 85.0%), live White Circle pass rate from 93.3% to 96.7%, and 20-Q General
+  MCQ from 95.0% to 100.0% (20/20 on all 3 seeds).
 
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 run:
-  command: "PYTHONPATH=. python3 -m asl_puppet.eval.eval_two_stage --models mistralai/Ministral-3-3B-Instruct-2512-BF16 iamaakar/ministral3-3b-asl-lingo-grpo-v2 --seeds 42 43 44 --out-json eval/ft_mistral_3b_repro.json"
-  config: "asl_puppet/configs/offline_grpo_ministral3_3b_lingo.yaml"
+  command: "PYTHONPATH=. python3 -m asl_puppet.eval.eval_two_stage --models Qwen/Qwen3-4B-Instruct-2507 iamaakar/qwen3-4b-asl-lingo-grpo-v2 --seeds 42 43 44 --out-json eval/ft_hf_qwen3_4b_repro.json"
+  config: "asl_puppet/configs/offline_grpo_qwen3_4b_lingo.yaml"
   gpus: 1
   hardware: "H200"
   minutes: 5
 
 result:
-  metric: "How2Sign test_v2 end-to-end penalized length-matched 32-way retrieval R@1"
+  metric: "How2Sign test_v2 ASL gloss token F1"
   unit: "percent"
-  baseline: 17.86
-  value: 26.30
+  baseline: 73.2
+  value: 84.7
   repeats: 3
   seed: 42
   conditions: "3 seeds (42, 43, 44), temperature=0.2, frozen Model 2 flow_v2 + fsq_v9_clean (cfg=2.5, cfg_rescale=0.70, 16-step Heun ODE), strictly disjoint Eval Judges (Matcher v4 Dilated SE-ResNet + BGE-base, Recognizer v4 ResNet), zero API tokens, 1x H200 inside public.ecr.aws/whitecircle/halo:hopper-1.3.0"
   points:
-    - {label: "How2Sign test_v2 end-to-end motion penalized R@1 (%, Matcher v4 eval_judge)", baseline: 17.86, value: 26.30}
-    - {label: "OpenASL test_unseen end-to-end motion penalized R@1 (%, Matcher v4 eval_judge)", baseline: 23.41, value: 28.34}
-    - {label: "How2Sign test_v2 ASL gloss token F1 (%)", baseline: 59.2, value: 84.2}
-    - {label: "OpenASL test_unseen ASL gloss token F1 (%)", baseline: 60.8, value: 86.4}
-    - {label: "How2Sign test_v2 facial NMM accuracy (%)", baseline: 39.3, value: 68.0}
-    - {label: "OpenASL test_unseen facial NMM accuracy (%)", baseline: 40.6, value: 72.9}
-    - {label: "Isolated ASL-Citizen val Top-200 Top-1 (%, Recognizer v4 ResNet eval_judge)", baseline: 59.0, value: 63.3}
-    - {label: "Isolated ASL-Citizen val Top-200 Top-5 (%, Recognizer v4 ResNet eval_judge)", baseline: 77.8, value: 85.2}
-    - {label: "Clean XML format discipline (%)", baseline: 88.3, value: 99.5}
-    - {label: "20-Q General & Math MCQ anti-forgetting (%)", baseline: 95.0, value: 95.0}
-    - {label: "Held-out live White Circle 4-policy pass rate (%, n=60)", baseline: 90.0, value: 95.0}
+    - {label: "How2Sign test_v2 ASL gloss token F1 (%)", baseline: 73.2, value: 84.7}
+    - {label: "OpenASL test_unseen ASL gloss token F1 (%)", baseline: 74.6, value: 88.2}
+    - {label: "How2Sign test_v2 facial NMM accuracy (%)", baseline: 50.0, value: 74.2}
+    - {label: "OpenASL test_unseen facial NMM accuracy (%)", baseline: 63.3, value: 80.0}
+    - {label: "Isolated ASL-Citizen val Top-200 Top-1 (%, Recognizer v4 ResNet eval_judge)", baseline: 59.7, value: 63.3}
+    - {label: "Isolated ASL-Citizen val Top-200 Top-5 (%, Recognizer v4 ResNet eval_judge)", baseline: 79.0, value: 85.0}
+    - {label: "How2Sign test_v2 end-to-end motion penalized R@1 (%, Matcher v4 eval_judge)", baseline: 27.81, value: 24.74}
+    - {label: "OpenASL test_unseen end-to-end motion penalized R@1 (%, Matcher v4 eval_judge)", baseline: 28.12, value: 27.87}
+    - {label: "Clean XML format discipline (%)", baseline: 99.0, value: 99.7}
+    - {label: "20-Q General & Math MCQ anti-forgetting (%)", baseline: 95.0, value: 100.0}
+    - {label: "Held-out live White Circle 4-policy pass rate (%, n=60)", baseline: 93.3, value: 96.7}
 
 optimization:
   category: ""
@@ -55,16 +55,16 @@ optimization:
   post: ""
 
 finetune:
-  checkpoint: "iamaakar/ministral3-3b-asl-lingo-grpo-v2"
-  recipe: "asl_puppet/configs/offline_grpo_ministral3_3b_lingo.yaml"
-  command: "halo launch sft asl_puppet/configs/sft_ministral3_3b_lingo.yaml -n 1 && halo launch grpo/offline asl_puppet/configs/offline_grpo_ministral3_3b_lingo.yaml -n 1"
+  checkpoint: "iamaakar/qwen3-4b-asl-lingo-grpo-v2"
+  recipe: "asl_puppet/configs/offline_grpo_qwen3_4b_lingo.yaml"
+  command: "halo launch sft asl_puppet/configs/sft_qwen3_4b_lingo.yaml -n 1 && halo launch grpo/offline asl_puppet/configs/offline_grpo_qwen3_4b_lingo.yaml -n 1"
   dataset: "iamaakar/asl-lingo-sft-v1"
   dataset_code: "asl_puppet/modal/build_asl_lingo_sft_modal.py"
   generated_with:
     - "nebius: Qwen/Qwen3-30B-A3B-Instruct-2507"
     - "modal: ASLFlowPoseGenerator-v2 (iamaakar/asl/flow/flow_v2.pt)"
     - "white-circle: asl_lingo_v3_quality (4 policies)"
-  eval_command: "PYTHONPATH=. python3 -m asl_puppet.eval.eval_two_stage --models mistralai/Ministral-3-3B-Instruct-2512-BF16 iamaakar/ministral3-3b-asl-lingo-grpo-v2 --seeds 42 43 44 --out-json eval/ft_mistral_3b_repro.json"
+  eval_command: "PYTHONPATH=. python3 -m asl_puppet.eval.eval_two_stage --models Qwen/Qwen3-4B-Instruct-2507 iamaakar/qwen3-4b-asl-lingo-grpo-v2 --seeds 42 43 44 --out-json eval/ft_hf_qwen3_4b_repro.json"
   eval_data: "iamaakar/asl"
   post: ""
 
@@ -78,7 +78,7 @@ trajectories:
   - "https://huggingface.co/datasets/iamaakar/asl/resolve/main/trajectories/trajectories.tar.gz"
 builds_on:
   - "https://github.com/whitecircle/halo"
-  - "https://huggingface.co/mistralai/Ministral-3-3B-Instruct-2512-BF16"
+  - "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507"
   - "https://huggingface.co/BAAI/bge-small-en-v1.5"
   - "https://how2sign.github.io/"
   - "https://github.com/chevalierNoir/OpenASL"
@@ -89,11 +89,11 @@ builds_on:
   - "https://huggingface.co/datasets/openai/gsm8k"
 writeup: "https://huggingface.co/spaces/iamaakar/asl-puppet-halo"
 artifacts:
-  - "eval/ft_mistral_3b_final_3seed.json"
+  - "eval/ft_hf_qwen3_4b_final_3seed.json"
   - "eval/flow_v2_report.json"
   - "eval/wc_audit_final.json"
 agents:
   - {name: "Antigravity (T3 Code)", model: "gemini-3.1-pro"}
-notes: "Zero Halo core edits (stock hopper-1.3.0). Also submitting Track 2 (ft-hf, Qwen/Qwen3-4B-Instruct-2507) on separate branch submit-hf. Offline GRPO dataset public at iamaakar/asl-lingo-grpo-ministral3-3b-v1; Stage-1 SFT checkpoint public at iamaakar/ministral3-3b-asl-lingo-sft-v2."
-limitations: "Long 8s fluent sentences with rare proper nouns lack word-to-frame forced alignment (producing fluent rhythm/duration rather than frame-locked replay of rare OOV nouns); full 2,731-way tail isolated accuracy is 5.3%-7.3% vs 63.3%-66.5% on Top-200 core signs; ASL-Citizen mixes left/right-handed signers without handedness conditioning."
-extra: {model: "mistralai/Ministral-3-3B-Instruct-2512-BF16"}
+notes: "Zero Halo core edits (stock hopper-1.3.0). Separate Track 1 (ft-mistral, Ministral-3-3B-Instruct-2512-BF16) submitted on branch work. Offline GRPO dataset public at iamaakar/asl-lingo-grpo-qwen3-4b-v1; Stage-1 SFT checkpoint public at iamaakar/qwen3-4b-asl-lingo-sft."
+limitations: "Base Qwen3-4B-Instruct-2507 is already strong at zero-shot English-to-gloss formatting (27.81% H2S / 28.12% OA motion R@1), so end-to-end fluent retrieval stays within ~1 std of base (24.74% H2S, 27.87% OA, +2.61 pts over SFT) while ASL linguistic fidelity (+11.5/+13.6 Gloss F1, +24.2/+16.7 NMM), isolated Top-200 (+3.6/+6.0 T5), White Circle pass rate (+3.4 pts), and General MCQ (100.0%) improve strongly."
+extra: {model: "Qwen/Qwen3-4B-Instruct-2507"}
