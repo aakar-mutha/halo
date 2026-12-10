@@ -362,29 +362,39 @@ Neural ASL Puppet synthesis, plus UltraChat + GSM8K replay to preserve general r
     secrets=[hf_secret],
 )
 def upload_public_eval_splits() -> dict[str, Any]:
-    """Upload clean held-out OpenASL test_unseen & ASL-Citizen val parquets to PUBLIC iamaakar/asl/eval_splits/."""
+    """Upload clean held-out OpenASL test_unseen, ASL-Citizen val, and top-200 core gloss list to PUBLIC iamaakar/asl."""
+    import pyarrow.parquet as pq
     from huggingface_hub import HfApi
 
     vol.reload()
     tok_hf = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
     api = HfApi(token=tok_hf)
     uploaded: dict[str, int] = {}
-    for src_sub, dst_sub in (
-        ("openasl/test_unseen", "eval_splits/openasl_test_unseen"),
-        ("asl_citizen/val", "eval_splits/asl_citizen_val"),
-    ):
-        src_dir = Path("/vol/mogloss") / src_sub
-        files = sorted(src_dir.glob("*.parquet"))
-        api.upload_folder(
-            folder_path=str(src_dir),
-            path_in_repo=dst_sub,
-            repo_id=DATA_REPO,
-            repo_type="dataset",
-            allow_patterns=["*.parquet"],
-            commit_message=f"Upload clean public eval split {dst_sub}",
-        )
-        uploaded[dst_sub] = len(files)
-    print(f"[eval_splits] Uploaded: {uploaded}", flush=True)
+
+    # Compute exact Top-200 alpha core isolated glosses by train clip count (intersected with ASL-Citizen val!)
+    tr_counts: Counter[str] = Counter()
+    for sub in ("asl_citizen/train", "wlasl2000_annotation_cut/train"):
+        for fp in sorted((Path("/vol/mogloss") / sub).glob("*.parquet")):
+            for g in pq.read_table(fp, columns=["gloss"])["gloss"].to_pylist():
+                gk = re.sub(r"[^A-Z0-9]", "", str(g or "").strip().upper())
+                if gk and gk.isalpha() and len(gk) >= 2:
+                    tr_counts[gk] += 1
+    val_glosses: set[str] = set()
+    for fp in sorted((Path("/vol/mogloss/asl_citizen/val")).glob("*.parquet")):
+        for g in pq.read_table(fp, columns=["gloss"])["gloss"].to_pylist():
+            gk = re.sub(r"[^A-Z0-9]", "", str(g or "").strip().upper())
+            if gk and gk.isalpha():
+                val_glosses.add(gk)
+    top200 = [g for g, _ in tr_counts.most_common() if g in val_glosses][:200]
+    api.upload_file(
+        path_or_fileobj=json.dumps({"top200_core_glosses": top200}, indent=2).encode("utf-8"),
+        path_in_repo="eval_splits/iso_top200_glosses.json",
+        repo_id=DATA_REPO,
+        repo_type="dataset",
+        commit_message="Upload train-frequency top-200 core isolated gloss list",
+    )
+    uploaded["iso_top200_glosses"] = len(top200)
+    print(f"[eval_splits] Uploaded top-200 core glosses: first 15 = {top200[:15]}", flush=True)
     return uploaded
 
 

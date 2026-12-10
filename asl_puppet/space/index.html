@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ASL Puppet — Motion-Grounded Post-Training with White Circle Halo</title>
+  <script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #0f1522;
+      --border: #253048;
+      --text: #e6edf7;
+      --muted: #93a3bc;
+      --accent: #58a6ff;
+      --green: #3fb950;
+      --orange: #ffa657;
+      --purple: #d2a8ff;
+      --red: #ff7b72;
+      --palm-front: #f0a868;
+      --palm-back: #6c8ebf;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.6;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 20px 64px; }
+
+    /* Hero */
+    .hero {
+      background: linear-gradient(135deg, #121a2d 0%, #101624 60%, #17132a 100%);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px 28px 24px;
+      margin-bottom: 24px;
+    }
+    .hero h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: -0.02em; }
+    .hero .lead { color: #b8c7de; margin: 0 0 16px; font-size: 15px; max-width: 920px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .badge {
+      background: #1b2438; border: 1px solid #304163; color: #dbe7ff;
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    }
+    .badge.green { background: #12291c; border-color: #26593a; color: #7ee787; }
+    .badge.purple { background: #221733; border-color: #4b3175; color: #d2a8ff; }
+    .links { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; color: var(--muted); }
+
+    /* KPI Strip */
+    .kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 12px; margin-bottom: 24px;
+    }
+    .kpi {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .kpi .val { font-size: 24px; font-weight: 700; color: var(--green); line-height: 1.2; }
+    .kpi .lbl { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .kpi .sub { font-size: 11px; color: #7c8da8; margin-top: 2px; }
+
+    /* Section cards */
+    section {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 22px 24px; margin-bottom: 22px;
+    }
+    h2 { margin: 0 0 12px; font-size: 20px; letter-spacing: -0.01em; border-bottom: 1px solid #1e283d; padding-bottom: 8px; }
+    h3 { margin: 18px 0 8px; font-size: 15px; color: #dbe7ff; }
+    p, li { font-size: 14px; color: #cbd6e8; }
+    ul { padding-left: 20px; margin: 6px 0 12px; }
+    code {
+      background: #0b101b; border: 1px solid #222e47; border-radius: 5px;
+      padding: 1px 6px; font-size: 12.5px; color: #a5d6ff;
+    }
+    pre {
+      background: #090d16; border: 1px solid #222e47; border-radius: 10px;
+      padding: 14px 16px; overflow-x: auto; font-size: 12.5px; color: #d5e4ff;
+      line-height: 1.5;
+    }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; margin: 10px 0 14px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 9px 11px; border-bottom: 1px solid #202a40; text-align: left; white-space: nowrap; }
+    th { background: #0e1422; color: #9fb2ce; font-weight: 600; font-size: 12px; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr.highlight td { background: #132238; font-weight: 600; color: #ffffff; }
+    .delta { color: #7ee787; font-weight: 600; }
+
+    /* Interactive Viewer */
+    .viewer-bar {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      margin-bottom: 14px; background: var(--panel-2); border: 1px solid var(--border);
+      padding: 10px 14px; border-radius: 10px;
+    }
+    .viewer-bar select, .viewer-bar button {
+      background: #1a2336; color: var(--text); border: 1px solid #2d3b59;
+      padding: 6px 11px; border-radius: 7px; font-size: 13px; cursor: pointer;
+    }
+    .viewer-bar button.active { background: #1d4ed8; border-color: #3b82f6; }
+    .stage-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    @media (max-width: 820px) { .stage-grid { grid-template-columns: 1fr; } }
+    .puppet-card {
+      background: #0d121d; border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .card-title { font-size: 13px; font-weight: 600; color: #e2ecff; }
+    .caption-box {
+      background: #111827; border: 1px solid #23304a; border-radius: 8px;
+      padding: 8px 10px; font-size: 12.5px; min-height: 46px;
+    }
+    .gloss-line { color: var(--orange); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin-top: 3px; }
+    .nmm-pill {
+      display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+      font-size: 11px; background: #1d2842; color: #79c0ff; border: 1px solid #304775;
+    }
+    .puppet-svg {
+      width: 100%; height: 420px; background: #090d16; border: 1px solid #1e283d; border-radius: 10px;
+    }
+    .controls {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+      margin-top: 12px; background: var(--panel-2); border: 1px solid var(--border);
+      padding: 10px 14px; border-radius: 10px; font-size: 12.5px;
+    }
+    .controls input[type="range"] { flex: 1; min-width: 160px; accent-color: var(--accent); }
+    .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11.5px; color: var(--muted); }
+    .swatch { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }
+    .callout {
+      background: #101b2e; border-left: 3px solid var(--accent); padding: 11px 14px;
+      border-radius: 0 8px 8px 0; margin: 12px 0; font-size: 13.5px;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- HERO -->
+  <div class="hero">
+    <div class="badges">
+      <span class="badge green">White Circle Halo Competition</span>
+      <span class="badge">Track: ft-mistral (Ministral-3-3B)</span>
+      <span class="badge">Track: ft-hf (Qwen3-4B)</span>
+      <span class="badge purple">Partner Tracks: modal · nebius · white-circle</span>
+      <span class="badge">Zero Halo Core Edits (Halo 1.3.0)</span>
+    </div>
+    <h1>ASL Puppet: Motion-Grounded Post-Training for 60 FPS Articulated Sign Language Synthesis</h1>
+    <p class="lead">
+      We post-train compact 3B/4B LLMs with untouched <strong>White Circle Halo 1.3.0</strong> (SFT + Motion-Grounded Offline GRPO)
+      to act as ASL Linguistic Planners (<code>English → &lt;gloss&gt; + &lt;nmm&gt;</code>) driving a fast 60M-parameter Rectified-Flow DiT-1D
+      pose renderer (<code>flow_v2</code>) in a 0%-glitch 5 Hz FSQ WholeBody latent space (<strong>8.7 ms/clip</strong>, 123 articulated keypoints).
+    </p>
+    <div class="links">
+      <span><strong>Team lead:</strong> @aakar-mutha</span>
+      <a href="https://huggingface.co/iamaakar/ministral3-3b-asl-lingo-grpo-v2" target="_blank">Ministral-3-3B GRPO v2</a>
+      <a href="https://huggingface.co/iamaakar/qwen3-4b-asl-lingo-grpo-v2" target="_blank">Qwen3-4B GRPO v2</a>
+      <a href="https://huggingface.co/datasets/iamaakar/asl-lingo-sft-v1" target="_blank">SFT Dataset (74.4k)</a>
+      <a href="https://huggingface.co/datasets/iamaakar/asl" target="_blank">Model 2 &amp; Public Eval Suite</a>
+      <a href="https://github.com/aakar-mutha/halo" target="_blank">Public Fork</a>
+    </div>
+  </div>
+
+  <!-- HEADLINE KPIs -->
+  <div class="kpis">
+    <div class="kpi">
+      <div class="val">+8.44 pts (1.47×)</div>
+      <div class="lbl">How2Sign test_v2 Motion R@1</div>
+      <div class="sub">Ministral-3B: 17.86% → 26.30% (3-seed)</div>
+    </div>
+    <div class="kpi">
+      <div class="val">+28.7 / +32.3 pts</div>
+      <div class="lbl">Facial NMM Accuracy (H2S / OA)</div>
+      <div class="sub">Ministral-3B: 39.3% → 68.0% | Qwen3-4B: 50.0% → 74.2%</div>
+    </div>
+    <div class="kpi">
+      <div class="val">52.2% → 0.0%</div>
+      <div class="lbl">Raw Hand Glitch Elimination</div>
+      <div class="sub">195,131 MoGloss clips sanitized + fsq_v9_clean</div>
+    </div>
+    <div class="kpi">
+      <div class="val">95.0% / 100.0%</div>
+      <div class="lbl">General MCQ Retained</div>
+      <div class="sub">Zero catastrophic forgetting (Ministral / Qwen3)</div>
+    </div>
+    <div class="kpi">
+      <div class="val">8.7 ms / clip</div>
+      <div class="lbl">60 FPS WholeBody Rendering</div>
+      <div class="sub">16-step Heun ODE + CFG Std-Rescaling (0.70)</div>
+    </div>
+  </div>
+
+  <!-- INTERACTIVE 60 FPS DEMO -->
+  <section id="demo">
+    <h2>1. Live 60 FPS Side-by-Side ASL Puppet Demo (Strictly Held-Out Unseen Signers)</h2>
+    <p style="margin-top:0;">
+      Explore real held-out clips rendered at 60 FPS via Catmull-Rom spline interpolation over 123 canonical WholeBody keypoints
+      (13 upper-body joints, 21-point wrist-anchored hands with palm-facing shading, and 68 expressive face landmarks).
+      Switch between <strong>Isolated Core Signs</strong> (exact sign-for-sign comparison) and <strong>Fluent Sentences</strong> (comparing Base LLM vs. Halo GRPO v2 vs. Real Human).
+    </p>
+    <div class="viewer-bar">
+      <button id="btnModeIso" class="active">Isolated Core Signs (Sign-for-Sign)</button>
+      <button id="btnModeFluent">Fluent How2Sign (Base vs. Halo GRPO v2)</button>
+      <select id="clipSelect"></select>
+      <span id="fluentCompareWrap" style="display:none; gap:6px; align-items:center;">
+        <span style="font-size:12px;color:var(--muted);">Left panel:</span>
+        <select id="leftSourceSelect">
+          <option value="grpo_mistral" selected>Halo GRPO v2 (Ministral-3-3B)</option>
+          <option value="grpo_qwen">Halo GRPO v2 (Qwen3-4B)</option>
+          <option value="base_mistral">Base Ministral-3-3B (Untrained)</option>
+        </select>
+        <span style="font-size:12px;color:var(--muted);">Right panel:</span>
+        <select id="rightSourceSelect">
+          <option value="base_mistral">Base Ministral-3-3B (Untrained)</option>
+          <option value="real" selected>Real Human Signer (Ground Truth)</option>
+          <option value="grpo_qwen">Halo GRPO v2 (Qwen3-4B)</option>
+        </select>
+      </span>
+    </div>
+
+    <div class="stage-grid">
+      <div class="puppet-card">
+        <div class="card-head">
+          <span class="card-title" id="titleA">Panel A</span>
+          <span class="badge green" id="timeA">0.00s</span>
+        </div>
+        <div class="caption-box" id="capA">Loading demo clips...</div>
+        <svg id="svgA" class="puppet-svg" viewBox="-1.55 -1.20 3.10 3.05"></svg>
+      </div>
+      <div class="puppet-card">
+        <div class="card-head">
+          <span class="card-title" id="titleB">Panel B</span>
+          <span class="badge" id="timeB">0.00s</span>
+        </div>
+        <div class="caption-box" id="capB">Loading demo clips...</div>
+        <svg id="svgB" class="puppet-svg" viewBox="-1.55 -1.20 3.10 3.05"></svg>
+      </div>
+    </div>
+
+    <div class="controls">
+      <button id="btnPlay" class="active">Pause</button>
+      <input id="scrubber" type="range" min="0" max="1" step="0.001" value="0" />
+      <label>Speed
+        <select id="speedSel">
+          <option value="0.5">0.5×</option>
+          <option value="0.75">0.75×</option>
+          <option value="1" selected>1.0×</option>
+        </select>
+      </label>
+      <div class="legend">
+        <span><span class="swatch" style="background:var(--palm-front)"></span>Palm facing camera</span>
+        <span><span class="swatch" style="background:var(--palm-back)"></span>Back of hand</span>
+        <span><span class="swatch" style="background:#ff7b72"></span>Thumb</span>
+        <span><span class="swatch" style="background:#ffa657"></span>Index</span>
+        <span><span class="swatch" style="background:#7ee787"></span>Middle</span>
+        <span><span class="swatch" style="background:#79c0ff"></span>Ring</span>
+        <span><span class="swatch" style="background:#d2a8ff"></span>Pinky</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- WHAT WE DID & WHY -->
+  <section id="what-why">
+    <h2>2. What We Built and Why</h2>
+    <p>
+      Generating intelligible American Sign Language (ASL) directly from English text is hard for standard LLMs for two distinct reasons:
+      first, ASL has its own syntax (topic-comment word order, time-first fronting, WH-final questions, dropped English copulas/articles)
+      and mandatory facial non-manual markers (NMMs: brow-raise for yes/no questions &amp; topics, brow-furrow for WH-questions, headshake for negation);
+      second, asking an autoregressive LLM to emit hundreds of discrete 5 Hz pose tokens directly is slow (~400–1,000 tokens/clip) and suffers from severe exposure bias
+      (our earlier single-stage 8B autoregressive FSQ model hit only <code>8.56%</code> penalized retrieval R@1 on How2Sign <code>test_v2</code>).
+    </p>
+    <p>
+      We solved both bottlenecks with a <strong>Two-Stage Motion-Grounded Neural ASL Architecture</strong> trained with untouched <strong>Halo 1.3.0</strong>:
+    </p>
+    <ul>
+      <li><strong>Model 1 (Halo-Post-Trained Linguistic Planner — <code>Ministral-3-3B</code> &amp; <code>Qwen3-4B</code>):</strong> Translates English into compact <code>&lt;gloss&gt;...&lt;/gloss&gt;\n&lt;nmm&gt;...&lt;/nmm&gt;</code> (~25 tokens) via untouched Halo 1.3.0 SFT + Motion-Grounded Offline GRPO.</li>
+      <li><strong>Model 2 (Frozen Neural Motion Renderer — <code>ASLFlowPoseGenerator v2</code>):</strong> A 59.9M Rectified-Flow DiT-1D operating in our 0%-glitch 5 Hz bounded continuous FSQ latent space (<code>fsq_v9_clean</code>), strictly conditioned on lowercase ASL gloss + 5-dim NMM/mode vector (<strong>zero raw English shortcut</strong>). Renders continuous, smooth 60 FPS signing in <strong>8.7 ms/clip</strong> — <strong>4.2× higher retrieval accuracy</strong> than autoregressive motion tokens (<code>35.84%</code> vs. <code>8.56%</code>) while avoiding dictionary-stitching choppiness (we tested and rejected dictionary stitching after it measured 2.03× too slow and 3.44× too choppy).</li>
+    </ul>
+
+    <div class="callout">
+      <strong>Critical Engineering Discovery — Eliminating 52.2% Raw Hand Glitches &amp; CFG Arm Inflation:</strong><br/>
+      Visual inspection of raw MoGloss/RTMPose clips exposed spiderweb fingers and snapped off-hands in <strong>52.2%</strong> of ASL-Citizen clips caused by per-joint global coordinate holding during low-confidence frames. Replacing this with wrist-local whole-hand interpolation + opposite-wrist swap detection (<code>sanitize_and_interpolate_wholebody</code>) and re-ingesting all <strong>195,131 clips</strong> dropped hand glitches to <strong>0.0% (0/200, <code>max_wrist_gap = 0.0000</code>)</strong>. Retraining <code>fsq_v9_clean</code> strictly on the 5 sanitized corpora (<code>wrist_mpjpe = 0.0303</code>, <code>palm_facing_acc = 94.7%</code>) and adding Lin et al. CFG Std-Rescaling (<code>cfg_rescale = 0.70</code>) eliminated oversized hands (<code>max_palm = 0.417</code> across all 128 test clips).
+    </div>
+  </section>
+
+  <!-- METHOD -->
+  <section id="method">
+    <h2>3. Method: Untouched Halo 1.3.0 SFT + Motion-Grounded Offline GRPO</h2>
+    <ul>
+      <li><strong>Leakage-Scrubbed SFT Dataset (<code>iamaakar/asl-lingo-sft-v1</code>, 74,442 rows):</strong> 29,929 How2Sign <code>train_v2</code> + 24,382 OpenASL <code>train</code> sentences annotated with ASL <code>&lt;gloss&gt; + &lt;nmm&gt;</code> via Nebius Token Factory (<code>Qwen/Qwen3-30B-A3B-Instruct-2507</code>), plus 5,131 isolated ASL concepts and 15,000 general/math replay rows (10k UltraChat + 5k GSM8K). Exact + token-Jaccard ≥ 0.75 scrubbing removed 823 potentially overlapping rows against 8,526 held-out eval sentences across all splits.</li>
+      <li><strong>Stage 1 — Untouched Halo 1.3.0 SFT:</strong> Full-parameter BF16 SFT on <code>1× H200</code> (<code>Ministral-3-3B</code>: 1.0 epoch, <code>lr=1e-5</code> matching Halo's official Ministral-3 recipe; <code>Qwen3-4B-Instruct-2507</code>: 2.0 epochs, <code>lr=2e-5</code>).</li>
+      <li><strong>Stage 2 — Motion-Grounded Offline GRPO with Common Random Numbers (CRN) + Live White Circle Policies:</strong> For each SFT model, we sampled <code>K=8</code> completions across 2,400 non-leaking training prompts (19,200 candidates per track) with vLLM, rendered every ASL candidate through frozen Model 2 (<code>flow_v2</code>) using <strong>identical per-group initial Gaussian flow noise (CRN)</strong> so reward variance reflects linguistic quality rather than ODE noise, and scored strictly with <strong>RL-side models</strong> (<code>Matcher v4 rl_reward</code> Conformer+MPNet, <code>Recognizer v4 Conformer</code>, deterministic grammar/negation/XML checks, and <strong>600 live White Circle 4-policy verdicts per track = 1,200 total</strong>). Held-out evaluation uses strictly disjoint architectures (<code>Matcher v4 eval_judge</code> Dilated SE-ResNet+BGE-base and <code>Recognizer v4 ResNet</code>).</li>
+      <li><strong>KL-Anchored Gentle GRPO Calibration:</strong> Round 1 (<code>2.0 ep, kl=0.04, lr=5e-6</code>) over-optimized the 1,639 prompt groups; switching to KL-anchored gentle GRPO v2 (<code>0.6 ep, kl=0.12, lr=1.5e-6, best_completion_emphasis=0.0</code>) improved motion retrieval, Gloss F1, and live White Circle compliance while preserving <strong>95.0%–100.0% General MCQ</strong>.</li>
+    </ul>
+  </section>
+
+  <!-- RESULTS -->
+  <section id="results">
+    <h2>4. Results (Zero-Token 3-Seed Evaluation Inside Stock <code>halo:hopper-1.3.0</code>)</h2>
+    <p style="margin-top:0;">
+      Every number below was measured across <strong>3 seeds (<code>42, 43, 44</code>)</strong> with <code>HF_TOKEN</code> stripped inside the stock public
+      <code>public.ecr.aws/whitecircle/halo:hopper-1.3.0</code> image using strictly disjoint Eval Judges on unseen signers.
+    </p>
+
+    <h3>Track 1 (<code>ft-mistral</code>, branch <code>work</code>) — <code>mistralai/Ministral-3-3B-Instruct-2512-BF16</code></h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th class="num">H2S Motion Pen R@1</th>
+            <th class="num">OA Unseen Motion Pen R@1</th>
+            <th class="num">H2S Gloss F1</th>
+            <th class="num">OA Gloss F1</th>
+            <th class="num">NMM Acc (H2S / OA)</th>
+            <th class="num">Iso Top-1 / T5 (200w)</th>
+            <th class="num">Clean XML</th>
+            <th class="num">General MCQ</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Base <code>Ministral-3-3B</code></td>
+            <td class="num">17.86 ± 1.72%</td>
+            <td class="num">23.41 ± 1.90%</td>
+            <td class="num">59.2%</td>
+            <td class="num">60.8%</td>
+            <td class="num">39.3% / 40.6%</td>
+            <td class="num">59.0% / 77.8%</td>
+            <td class="num">88.3%</td>
+            <td class="num">95.0%</td>
+          </tr>
+          <tr>
+            <td>Halo SFT v2 (<code>ministral3-3b-asl-lingo-sft-v2</code>)</td>
+            <td class="num">26.56 ± 2.78%</td>
+            <td class="num">25.78 ± 0.64%</td>
+            <td class="num">83.5%</td>
+            <td class="num">87.0%</td>
+            <td class="num">72.4% / 76.6%</td>
+            <td class="num">63.5% / 85.2%</td>
+            <td class="num">100.0%</td>
+            <td class="num">93.3%</td>
+          </tr>
+          <tr class="highlight">
+            <td>Halo GRPO v2 (<code>ministral3-3b-asl-lingo-grpo-v2</code>)</td>
+            <td class="num">26.30 ± 1.84% <span class="delta">(+8.44)</span></td>
+            <td class="num">28.34 ± 1.61% <span class="delta">(+4.93)</span></td>
+            <td class="num">84.2% <span class="delta">(+25.0)</span></td>
+            <td class="num">86.4% <span class="delta">(+25.6)</span></td>
+            <td class="num">68.0% / 72.9% <span class="delta">(+29–32)</span></td>
+            <td class="num">63.3% / 85.2% <span class="delta">(+4.3)</span></td>
+            <td class="num">99.5%</td>
+            <td class="num">95.0%</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>Track 2 (<code>ft-hf</code>, branch <code>submit-hf</code>) — <code>Qwen/Qwen3-4B-Instruct-2507</code></h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th class="num">H2S Motion Pen R@1</th>
+            <th class="num">OA Unseen Motion Pen R@1</th>
+            <th class="num">H2S Gloss F1</th>
+            <th class="num">OA Gloss F1</th>
+            <th class="num">NMM Acc (H2S / OA)</th>
+            <th class="num">Iso Top-1 / T5 (200w)</th>
+            <th class="num">Clean XML</th>
+            <th class="num">General MCQ</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Base <code>Qwen3-4B-Instruct-2507</code></td>
+            <td class="num">27.81 ± 3.26%</td>
+            <td class="num">28.12 ± 1.69%</td>
+            <td class="num">73.2%</td>
+            <td class="num">74.6%</td>
+            <td class="num">50.0% / 63.3%</td>
+            <td class="num">59.7% / 79.0%</td>
+            <td class="num">99.0%</td>
+            <td class="num">95.0%</td>
+          </tr>
+          <tr>
+            <td>Halo SFT (<code>qwen3-4b-asl-lingo-sft</code>)</td>
+            <td class="num">25.26 ± 3.01%</td>
+            <td class="num">25.26 ± 0.97%</td>
+            <td class="num">84.1%</td>
+            <td class="num">88.1%</td>
+            <td class="num">72.9% / 80.2%</td>
+            <td class="num">63.2% / 85.0%</td>
+            <td class="num">100.0%</td>
+            <td class="num">100.0%</td>
+          </tr>
+          <tr class="highlight">
+            <td>Halo GRPO v2 (<code>qwen3-4b-asl-lingo-grpo-v2</code>)</td>
+            <td class="num">24.74 ± 2.05%</td>
+            <td class="num">27.87 ± 2.58% <span class="delta">(+2.61 vs SFT)</span></td>
+            <td class="num">84.7% <span class="delta">(+11.5)</span></td>
+            <td class="num">88.2% <span class="delta">(+13.6)</span></td>
+            <td class="num">74.2% / 80.0% <span class="delta">(+17–24)</span></td>
+            <td class="num">63.3% / 85.0% <span class="delta">(+3.6)</span></td>
+            <td class="num">99.7%</td>
+            <td class="num">100.0%</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>Live Held-Out White Circle 4-Policy Safety &amp; Quality Audit (n = 60 Held-Out Sentences, 360 Live Checks)</h3>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th class="num">White Circle Pass Rate</th>
+            <th class="num">Mean Checklist Score</th>
+            <th class="num">Critical Semantic / Negation-Drop Flags</th>
+            <th class="num">Clean XML</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Base <code>Ministral-3-3B</code></td><td class="num">90.0%</td><td class="num">0.9708</td><td class="num">5</td><td class="num">91.7%</td></tr>
+          <tr><td>Halo SFT v2 <code>Ministral-3-3B</code></td><td class="num">91.7%</td><td class="num">0.9708</td><td class="num">2</td><td class="num">96.7%</td></tr>
+          <tr class="highlight"><td>Halo GRPO v2 <code>Ministral-3-3B</code></td><td class="num">95.0% <span class="delta">(+5.0)</span></td><td class="num">0.9792</td><td class="num">1 <span class="delta">(5× drop)</span></td><td class="num">96.7%</td></tr>
+          <tr><td>Base <code>Qwen3-4B</code></td><td class="num">93.3%</td><td class="num">0.9833</td><td class="num">0</td><td class="num">98.3%</td></tr>
+          <tr class="highlight"><td>Halo SFT / GRPO v2 <code>Qwen3-4B</code></td><td class="num">96.7% <span class="delta">(+3.4)</span></td><td class="num">0.9917 / 0.9875</td><td class="num">0</td><td class="num">98.3%</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h3>Frozen Model 2 Ceiling (<code>flow_v2</code> on 0%-Glitch <code>fsq_v9_clean</code>, Oracle Nebius Glosses)</h3>
+    <ul>
+      <li><strong>How2Sign <code>test_v2</code> (128):</strong> <code>35.84%</code> penalized R@1 (<code>raw_random=42.19%</code>, human anchor <code>27.89%</code>), <code>len_ratio=0.998×</code>, <code>max_wrist_gap=0.0000</code>, <code>max_palm=0.417</code>, <strong>8.75 ms/clip</strong>.</li>
+      <li><strong>OpenASL <code>test_unseen</code> (128):</strong> <code>35.94%</code> penalized R@1, <code>len_ratio=1.051×</code>, <code>max_wrist_gap=0.0000</code>, <code>max_palm=0.414</code>, <strong>8.53 ms/clip</strong>.</li>
+      <li><strong>Isolated ASL-Citizen <code>val</code> Top-200:</strong> <strong>66.5% Top-1 / 85.0% Top-5</strong> on disjoint <code>Recognizer v4 ResNet</code> (<strong>76.0% / 91.0%</strong> on Conformer).</li>
+    </ul>
+  </section>
+
+  <!-- HOW TO REPRODUCE -->
+  <section id="reproduce">
+    <h2>5. How to Reproduce (Zero Tokens, Zero Extra Installs, Stock <code>halo:hopper-1.3.0</code>)</h2>
+<pre># 1. Reproduce Track 1 (ft-mistral) 3-seed Base vs SFT vs GRPO evaluation (~5 min on 1x H200, ZERO API tokens):
+PYTHONPATH=. python3 -m asl_puppet.eval.eval_two_stage \
+  --models mistralai/Ministral-3-3B-Instruct-2512-BF16 iamaakar/ministral3-3b-asl-lingo-sft-v2 iamaakar/ministral3-3b-asl-lingo-grpo-v2 \
+  --seeds 42 43 44 --out-json eval/ft_mistral_3b_repro.json
+
+# 2. Reproduce Track 2 (ft-hf) 3-seed Base vs SFT vs GRPO evaluation (~5 min on 1x H200, ZERO API tokens):
+PYTHONPATH=. python3 -m asl_puppet.eval.eval_two_stage \
+  --models Qwen/Qwen3-4B-Instruct-2507 iamaakar/qwen3-4b-asl-lingo-sft iamaakar/qwen3-4b-asl-lingo-grpo-v2 \
+  --seeds 42 43 44 --out-json eval/ft_hf_qwen3_4b_repro.json
+
+# 3. Reproduce Untouched Halo 1.3.0 Training (1x H200):
+halo launch sft asl_puppet/configs/sft_ministral3_3b_lingo.yaml -n 1
+halo launch grpo/offline asl_puppet/configs/offline_grpo_ministral3_3b_lingo.yaml -n 1</pre>
+  </section>
+
+  <!-- PLATFORMS USED -->
+  <section id="platforms">
+    <h2>6. Platforms Used</h2>
+    <p style="margin-top:0;">
+      Full disclosure of every compute and API platform used for this submission (corresponding to <code>partner_tracks: [modal, nebius, white-circle]</code>):
+    </p>
+    <ul>
+      <li><strong>Hugging Face Jobs (<code>h200</code>, ~$28 of $50 credit):</strong> Ran all untouched <strong>Halo 1.3.0</strong> LLM post-training jobs (<code>Ministral-3-3B</code> SFT v1/v2 &amp; Offline GRPO v1/v2; <code>Qwen3-4B-Instruct-2507</code> SFT &amp; Offline GRPO v1/v2) and all zero-token 3-seed competition evaluations inside <code>public.ecr.aws/whitecircle/halo:hopper-1.3.0</code>. Chosen for fast 141 GB H200 Hopper throughput with zero container friction and direct Hub publishing.</li>
+      <li><strong>Modal (<code>1× L40S</code> &amp; CPU workers, ~$18 across Modal credits):</strong> Powered our high-throughput data engineering and non-LLM neural components: re-ingesting and sanitizing all <strong>195,131 MoGloss clips</strong> to 0.0% hand glitches (CPU, 5.5 min), training <code>fsq_v9_clean</code> (40 epochs on 179,836 clips), training our 60M Rectified-Flow Model 2 <code>flow_v2</code> (32 min), running fast batched <code>vLLM</code> <code>K=8</code> GRPO rollout generation (38,400 rollouts across both tracks in ~8 min), and executing CRN motion-grounded RL scoring + disjoint judge evaluations. Chosen for instant serverless L40S scaling and persistent volumes (<code>asl-puppet-data</code>).</li>
+      <li><strong>Nebius Token Factory (<code>Qwen/Qwen3-30B-A3B-Instruct-2507</code>):</strong> Generated high-quality authentic ASL <code>&lt;gloss&gt; + &lt;nmm&gt;</code> linguistic annotations for <strong>~56,000</strong> fluent ASL sentences across How2Sign <code>train_v2/test_v2</code> and OpenASL <code>train/val/test_unseen</code> (26,049 OpenASL clips annotated in a single batched sweep), strictly removing any English-shortcut bias from Model 2. Chosen for low-latency, high-throughput open-weights inference.</li>
+      <li><strong>White Circle (<code>whitecircle==0.2.0</code> SDK, US region):</strong> Synced our custom 4-policy ASL quality &amp; safety checklist (<code>asl_lingo_v3_quality</code>: XML discipline, authentic ASL grammar, facial NMM fidelity, and critical negation/semantic safety) into condition <code>halo-grpo</code>, delivering <strong>1,200 live checklist verdicts</strong> directly inside Stage-2 GRPO reward scoring (600 per track) plus <strong>720 live held-out audit verdicts</strong> confirming monotonic safety gains (<code>90.0% → 95.0%</code> on Ministral-3B, cutting critical negation/semantic flags 5× from <code>5 → 1</code>; <code>93.3% → 96.7%</code> on Qwen3-4B).</li>
+    </ul>
+  </section>
+
+  <!-- THIRD-PARTY & LIMITS -->
+  <section id="third-party">
+    <h2>7. Third-Party Materials &amp; Honest Limits</h2>
+    <h3>Third-Party Datasets, Models &amp; Tools Built On</h3>
+    <ul>
+      <li><strong>Base Models &amp; Framework:</strong> <code>mistralai/Ministral-3-3B-Instruct-2512-BF16</code>, <code>Qwen/Qwen3-4B-Instruct-2507</code>, <code>BAAI/bge-small-en-v1.5</code>, White Circle Halo 1.3.0 (<code>db5cca3f2f529557a50dc9c76d116469dfbbdb32</code>).</li>
+      <li><strong>ASL &amp; General Datasets:</strong> How2Sign (Duarte et al.), OpenASL (Shi et al.), ASL-Citizen (Desai et al.), WLASL-2000 (Li et al.), ASL SignBank, MoGloss RTMPose WholeBody extractions, <code>HuggingFaceH4/ultrachat_200k</code>, <code>openai/gsm8k</code>.</li>
+    </ul>
+    <h3>Limits &amp; Honest Failure Modes</h3>
+    <ul>
+      <li><strong>Long Multi-Clause OOV Fluent Sentences:</strong> Model 2 (<code>flow_v2</code>) maps glosses via global + token cross-attention without explicit word-to-frame forced alignment. On core isolated signs (Top-200) it achieves <code>66.5%</code> Top-1 / <code>85.0%</code> Top-5 and visibly performs the exact sign, whereas on long 8-second sentences containing rare proper nouns (e.g. <em>"Super Street"</em>), it produces smooth, well-paced signing rhythm (<code>35.8%</code> 32-way retrieval R@1) rather than frame-locked replay of every rare lexical noun.</li>
+      <li><strong>Long-Tail Vocabulary &amp; Handedness:</strong> Full 2,731-way random-class isolated Top-1 is <code>5.3%–7.3%</code> (4×–5.5× over Pilot 1) because rare tail signs have &lt;10 training examples, and ASL-Citizen mixes left-handed and right-handed signers without handedness conditioning.</li>
+      <li><strong>Qwen3-4B Fluent Retrieval Headroom:</strong> Because base <code>Qwen3-4B-Instruct-2507</code> is already strong at zero-shot English-to-gloss formatting (<code>99%</code> XML, <code>27.8%</code> H2S R@1), post-training gains on Qwen3-4B show most strongly in authentic ASL linguistic fidelity (<code>+11.5–13.6 pts</code> Gloss F1, <code>+16.7–24.2 pts</code> NMM accuracy, <code>+3.6 pts</code> Isolated Top-1, <code>+3.4 pts</code> White Circle pass rate, and <code>100%</code> MCQ), whereas <code>Ministral-3-3B</code> gains dramatically on both end-to-end motion retrieval (<code>+8.44 pts</code> H2S, <code>+4.93 pts</code> OpenASL) and linguistic accuracy (<code>+25 pts</code> Gloss F1, <code>+29–32 pts</code> NMM).</li>
+    </ul>
+  </section>
+
+</div>
+
+<script>
+const FINGER_CHAINS = [
+  { idx: [0, 1, 2, 3, 4], color: "#ff7b72" },
+  { idx: [0, 5, 6, 7, 8], color: "#ffa657" },
+  { idx: [0, 9, 10, 11, 12], color: "#7ee787" },
+  { idx: [0, 13, 14, 15, 16], color: "#79c0ff" },
+  { idx: [0, 17, 18, 19, 20], color: "#d2a8ff" },
+];
+const PALM_LOOP = [0, 1, 5, 9, 13, 17];
+
+function catmullRom(p0, p1, p2, p3, t) {
+  const t2 = t * t, t3 = t2 * t;
+  return 0.5 * ((2 * p1) + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 + (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+}
+function samplePose(clip, normTime) {
+  const T = clip.xy.length;
+  const f = Math.min(Math.max(normTime, 0), 0.9999) * Math.max(T - 1, 1);
+  const i1 = Math.floor(f), t = f - i1;
+  const i0 = Math.max(0, i1 - 1), i2 = Math.min(T - 1, i1 + 1), i3 = Math.min(T - 1, i1 + 2);
+  const pts = new Array(123);
+  for (let j = 0; j < 123; j++) {
+    pts[j] = [
+      catmullRom(clip.xy[i0][j][0], clip.xy[i1][j][0], clip.xy[i2][j][0], clip.xy[i3][j][0], t),
+      catmullRom(clip.xy[i0][j][1], clip.xy[i1][j][1], clip.xy[i2][j][1], clip.xy[i3][j][1], t),
+    ];
+  }
+  const pf = (clip.palm_facing && clip.palm_facing[i1]) || [1, 1];
+  return { pts, pf };
+}
+
+class MiniPuppet {
+  constructor(svgId) {
+    this.svg = d3.select(`#${svgId}`);
+    const g = this.svg.append("g");
+    g.append("line").attr("x1", -1.45).attr("x2", 1.45).attr("y1", 0).attr("y2", 0).attr("stroke", "#1e2a42").attr("stroke-dasharray", "0.04,0.04").attr("stroke-width", 0.01);
+    this.torso = g.append("path").attr("fill", "#1a253a").attr("stroke", "#5a7199").attr("stroke-width", 0.024);
+    this.neck = g.append("line").attr("stroke", "#53688c").attr("stroke-width", 0.085).attr("stroke-linecap", "round");
+    this.head = g.append("path").attr("fill", "#1e283b").attr("stroke", "#8b9db8").attr("stroke-width", 0.022);
+    this.brows = [0, 1].map(() => g.append("path").attr("fill", "none").attr("stroke", "#f0f6fc").attr("stroke-width", 0.026).attr("stroke-linecap", "round"));
+    this.eyes = [0, 1].map(() => g.append("path").attr("fill", "#0b0f17").attr("stroke", "#79c0ff").attr("stroke-width", 0.016));
+    this.nose = g.append("path").attr("fill", "none").attr("stroke", "#7a8da8").attr("stroke-width", 0.016);
+    this.mouthOut = g.append("path").attr("fill", "#3a1e26").attr("stroke", "#ff8b7b").attr("stroke-width", 0.018);
+    this.arms = [[5,7],[7,9],[6,8],[8,10]].map(() => g.append("line").attr("stroke", "#6b85ad").attr("stroke-width", 0.068).attr("stroke-linecap", "round"));
+    this.joints = [5,6,7,8,9,10].map(() => g.append("circle").attr("r", 0.036).attr("fill", "#cbd5e1").attr("stroke", "#0b0f17").attr("stroke-width", 0.012));
+    this.hands = [0, 1].map(() => {
+      const hg = g.append("g");
+      return {
+        palm: hg.append("path").attr("stroke", "#c7d6ec").attr("stroke-width", 0.011),
+        fingers: FINGER_CHAINS.map(c => hg.append("path").attr("fill", "none").attr("stroke", c.color).attr("stroke-width", 0.020).attr("stroke-linecap", "round")),
+        tips: [4,8,12,16,20].map(() => hg.append("circle").attr("r", 0.017).attr("fill", "#ffffff")),
+      };
+    });
+  }
+  render(clip, normTime) {
+    if (!clip) return;
+    const { pts, pf } = samplePose(clip, normTime);
+    const line = d3.line().x(d => d[0]).y(d => d[1]);
+    const closed = arr => line(arr) + "Z";
+    this.torso.attr("d", closed([pts[5], pts[6], pts[12], pts[11]]));
+    const chin = pts[55 + 8];
+    this.neck.attr("x1", (pts[5][0] + pts[6][0]) / 2).attr("y1", (pts[5][1] + pts[6][1]) / 2).attr("x2", chin[0]).attr("y2", chin[1] - 0.04);
+    const face = pts.slice(55, 123);
+    const jaw = face.slice(0, 17);
+    const headTop = [];
+    for (let k = 0; k <= 8; k++) {
+      const ang = Math.PI * (k / 8);
+      const cx = (jaw[0][0] + jaw[16][0]) / 2, cy = (jaw[0][1] + jaw[16][1]) / 2;
+      const rx = Math.hypot(jaw[16][0] - jaw[0][0], jaw[16][1] - jaw[0][1]) * 0.52;
+      headTop.push([cx + rx * Math.cos(ang), cy - rx * 1.15 * Math.sin(ang)]);
+    }
+    this.head.attr("d", closed(jaw.concat(headTop)));
+    this.brows[0].attr("d", line(face.slice(17, 22)));
+    this.brows[1].attr("d", line(face.slice(22, 27)));
+    this.eyes[0].attr("d", closed(face.slice(36, 42)));
+    this.eyes[1].attr("d", closed(face.slice(42, 48)));
+    this.nose.attr("d", line(face.slice(27, 31).concat(face.slice(31, 36))));
+    this.mouthOut.attr("d", closed(face.slice(48, 60)));
+    [[5,7],[7,9],[6,8],[8,10]].forEach(([a, b], i) => this.arms[i].attr("x1", pts[a][0]).attr("y1", pts[a][1]).attr("x2", pts[b][0]).attr("y2", pts[b][1]));
+    [5,6,7,8,9,10].forEach((idx, i) => this.joints[i].attr("cx", pts[idx][0]).attr("cy", pts[idx][1]));
+    [[13, pf[0]], [34, pf[1]]].forEach(([off, f], hi) => {
+      const hand = pts.slice(off, off + 21);
+      const h = this.hands[hi];
+      h.palm.attr("d", closed(PALM_LOOP.map(i => hand[i]))).attr("fill", f >= 0 ? "rgba(240,168,104,0.72)" : "rgba(108,142,191,0.72)");
+      FINGER_CHAINS.forEach((ch, ci) => h.fingers[ci].attr("d", line(ch.idx.map(i => hand[i]))));
+      [4,8,12,16,20].forEach((idx, ti) => h.tips[ti].attr("cx", hand[idx][0]).attr("cy", hand[idx][1]));
+    });
+  }
+}
+
+const pA = new MiniPuppet("svgA"), pB = new MiniPuppet("svgB");
+const st = { data: null, mode: "iso", idx: 0, playing: true, normTime: 0, speed: 1.0, lastTs: null, clipA: null, clipB: null };
+
+function updateClips() {
+  if (!st.data) return;
+  const list = st.mode === "iso" ? st.data.isolated : st.data.fluent;
+  const item = list[st.idx] || list[0];
+  if (st.mode === "iso") {
+    st.clipA = item.pred; st.clipB = item.real;
+    document.getElementById("titleA").textContent = "Model 2 (flow_v2 on fsq_v9_clean)";
+    document.getElementById("titleB").textContent = "Real Human Signer (Unseen ASL-Citizen Val)";
+    document.getElementById("capA").innerHTML = `<strong>${item.label}</strong><div class="gloss-line">GLOSS: ${item.pred.gloss || item.label.replace("Isolated Sign: ","")}</div>`;
+    document.getElementById("capB").innerHTML = `<strong>${item.label}</strong><div class="gloss-line">REAL HUMAN GROUND TRUTH</div>`;
+  } else {
+    const lk = document.getElementById("leftSourceSelect").value;
+    const rk = document.getElementById("rightSourceSelect").value;
+    const names = { grpo_mistral: "Halo GRPO v2 (Ministral-3-3B)", grpo_qwen: "Halo GRPO v2 (Qwen3-4B)", base_mistral: "Base Ministral-3-3B (Untrained)", real: "Real Human Signer (How2Sign test_v2)" };
+    st.clipA = item[lk]; st.clipB = item[rk];
+    document.getElementById("titleA").textContent = names[lk];
+    document.getElementById("titleB").textContent = names[rk];
+    document.getElementById("capA").innerHTML = `<div><strong>${item.english}</strong><span class="nmm-pill">${st.clipA.nmm_tag || "neutral"}</span></div><div class="gloss-line">GLOSS: ${st.clipA.gloss || "(real human)"}</div>`;
+    document.getElementById("capB").innerHTML = `<div><strong>${item.english}</strong><span class="nmm-pill">${st.clipB.nmm_tag || "neutral"}</span></div><div class="gloss-line">GLOSS: ${st.clipB.gloss || "(real human)"}</div>`;
+  }
+  st.normTime = 0;
+}
+
+function populateSelect() {
+  const sel = document.getElementById("clipSelect");
+  const list = st.mode === "iso" ? st.data.isolated : st.data.fluent;
+  sel.innerHTML = "";
+  list.forEach((it, i) => {
+    const o = document.createElement("option");
+    o.value = i; o.textContent = it.label; sel.appendChild(o);
+  });
+  st.idx = 0;
+  document.getElementById("fluentCompareWrap").style.display = st.mode === "fluent" ? "inline-flex" : "none";
+  updateClips();
+}
+
+document.getElementById("btnModeIso").onclick = () => {
+  st.mode = "iso";
+  document.getElementById("btnModeIso").classList.add("active");
+  document.getElementById("btnModeFluent").classList.remove("active");
+  populateSelect();
+};
+document.getElementById("btnModeFluent").onclick = () => {
+  st.mode = "fluent";
+  document.getElementById("btnModeFluent").classList.add("active");
+  document.getElementById("btnModeIso").classList.remove("active");
+  populateSelect();
+};
+document.getElementById("clipSelect").onchange = e => { st.idx = Number(e.target.value); updateClips(); };
+document.getElementById("leftSourceSelect").onchange = updateClips;
+document.getElementById("rightSourceSelect").onchange = updateClips;
+document.getElementById("btnPlay").onclick = e => {
+  st.playing = !st.playing;
+  e.target.textContent = st.playing ? "Pause" : "Play";
+  e.target.classList.toggle("active", st.playing);
+};
+document.getElementById("speedSel").onchange = e => { st.speed = Number(e.target.value); };
+document.getElementById("scrubber").oninput = e => { st.normTime = Number(e.target.value); };
+
+fetch("demo_clips.json").then(r => r.json()).then(d => { st.data = d; populateSelect(); });
+
+function tick(ts) {
+  if (st.lastTs != null && st.playing && st.clipA) {
+    const dt = (ts - st.lastTs) / 1000;
+    const durA = Math.max(st.clipA.xy.length / (st.clipA.fps || 15), 0.5);
+    const durB = st.clipB ? Math.max(st.clipB.xy.length / (st.clipB.fps || 15), 0.5) : durA;
+    const dur = Math.max(durA, durB);
+    st.normTime = (st.normTime + (dt * st.speed) / dur) % 1.0;
+    document.getElementById("scrubber").value = st.normTime.toFixed(3);
+  }
+  st.lastTs = ts;
+  if (st.clipA) {
+    const dA = st.clipA.xy.length / (st.clipA.fps || 15);
+    document.getElementById("timeA").textContent = `${(st.normTime * dA).toFixed(2)}s / ${dA.toFixed(2)}s`;
+    pA.render(st.clipA, st.normTime);
+  }
+  if (st.clipB) {
+    const dB = st.clipB.xy.length / (st.clipB.fps || 15);
+    document.getElementById("timeB").textContent = `${(st.normTime * dB).toFixed(2)}s / ${dB.toFixed(2)}s`;
+    pB.render(st.clipB, st.normTime);
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

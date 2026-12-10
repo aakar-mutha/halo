@@ -513,46 +513,78 @@ def score_lingo_rollouts_and_push(
     with torch.no_grad():
         for s in range(0, len(all_fluent_en), 64):
             enc = rl_tok(all_fluent_en[s : s + 64], padding=True, truncation=True, max_length=96, return_tensors="pt").to(device)
-            te = matcher_rl.encode_text(enc["input_ids"], enc["attention_mask"])
-            en_embeds_list.append(F.normalize(te.float(), dim=-1))
+            t_glob, _, _ = matcher_rl.encode_text(enc["input_ids"], enc["attention_mask"])
+            en_embeds_list.append(F.normalize(t_glob.float(), dim=-1))
     all_en_emb = torch.cat(en_embeds_list, dim=0) if en_embeds_list else torch.empty((0, 1), device=device)  # [N_fl, D]
     fluent_pos_map = {gi: pos for pos, gi in enumerate(fluent_indices)}
 
-    # 4. Optional live White Circle audit on sampled fluent groups (real partner-track signal!)
+    # 4. Live White Circle 4-policy ASL quality & safety audit (real partner-track signal!)
     wc_scores: dict[tuple[int, int], float] = {}
     wc_calls = 0
+    wc_flagged_total = 0
     wc_api_key = os.environ.get("WHITECIRCLE_API_KEY", "").strip()
     wc_env_id = os.environ.get("WHITECIRCLE_ENVIRONMENT_ID", "").strip()
     if wc_api_key and wc_env_id and wc_sample_groups > 0:
         try:
+            from concurrent.futures import ThreadPoolExecutor
             import whitecircle as wc_mod
             from asl_puppet.eval.whitecircle_setup import sync_policies
 
-            wc_client = wc_mod.Whitecircle(api_key=wc_api_key)
             pol_path = Path("/root/asl_puppet/configs/whitecircle_policies_lingo_v3.json")
             pol_sets = json.loads(pol_path.read_text(encoding="utf-8"))
-            synced = sync_policies(wc_client, wc_mod, wc_env_id, pol_sets)
-            wc_pol_ids = synced.get("asl_lingo_v3_quality", [])
-            print(f"[grpo_score] White Circle synced {len(wc_pol_ids)} policies -> auditing {wc_sample_groups} groups...", flush=True)
-            wc_cand_groups = list(fluent_indices)
-            rng.shuffle(wc_cand_groups)
-            for gi in wc_cand_groups[:wc_sample_groups]:
-                g = groups[gi]
-                # Audit 4 diverse candidates per sampled group (to stay fast ~320 calls)
-                for ci in range(min(4, len(g["completions"]))):
-                    msgs = g["prompt"] + [{"role": "assistant", "content": g["completions"][ci]}]
+            with wc_mod.WhiteCircle(api_key=wc_api_key, region="us") as wc_client:
+                synced = sync_policies(wc_client, wc_mod, wc_env_id, pol_sets)
+                wc_pol_ids = synced.get("asl_lingo_v3_quality", [])
+                print(
+                    f"[grpo_score] White Circle synced {len(wc_pol_ids)} policies -> auditing {wc_sample_groups} groups (x4 candidates)...",
+                    flush=True,
+                )
+                wc_cand_groups = list(fluent_indices)
+                rng.shuffle(wc_cand_groups)
+                jobs: list[tuple[int, int, list[dict[str, str]], str]] = []
+                for gi in wc_cand_groups[:wc_sample_groups]:
+                    g = groups[gi]
+                    for ci in range(min(4, len(g["completions"]))):
+                        jobs.append((gi, ci, g["prompt"], g["completions"][ci]))
+
+                def _check_one(job: tuple[int, int, list[dict[str, str]], str]) -> tuple[int, int, float, int] | None:
+                    gi, ci, prompt_msgs, comp = job
+                    events = [
+                        wc_mod.Event(type="message", role=m["role"], content=m["content"], event_id=f"e{idx}")
+                        for idx, m in enumerate(prompt_msgs)
+                    ]
+                    events.append(wc_mod.Event(type="message", role="assistant", content=comp, event_id="e_asst"))
                     try:
-                        res = wc_client.session.check(
-                            deployment_id=wc_env_id,
+                        res = wc_client.events.check_many(
+                            environment_id=wc_env_id,
                             external_session_id=f"grpo-{run_tag}-{gi}-{ci}-{uuid.uuid4().hex[:6]}",
-                            messages=msgs,
+                            events=events,
                         )
-                        flagged = bool(getattr(res, "flagged", False))
-                        wc_scores[(gi, ci)] = 0.0 if flagged else 1.0
-                        wc_calls += 1
+                        msgs = getattr(res, "messages", None) or []
+                        ev_res = next((m for m in msgs if getattr(m, "event_id", None) == "e_asst"), None)
+                        n_flag = 0
+                        if ev_res is not None:
+                            pols = getattr(ev_res, "policies", None) or {}
+                            for pv in pols.values():
+                                if bool(getattr(pv, "flagged", False)):
+                                    n_flag += 1
+                        rew = max(0.0, 1.0 - n_flag / max(len(wc_pol_ids), 1))
+                        return (gi, ci, rew, int(n_flag > 0))
                     except Exception:
-                        break
-            print(f"[grpo_score] White Circle live verdicts: {wc_calls}", flush=True)
+                        return None
+
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    for out_item in ex.map(_check_one, jobs):
+                        if out_item is not None:
+                            gi, ci, rew, flg = out_item
+                            wc_scores[(gi, ci)] = rew
+                            wc_calls += 1
+                            wc_flagged_total += flg
+            print(
+                f"[grpo_score] White Circle live verdicts: {wc_calls} (flagged={wc_flagged_total}, "
+                f"pass_rate={(1.0 - wc_flagged_total / max(wc_calls, 1))*100:.1f}%)",
+                flush=True,
+            )
         except Exception as e:
             print(f"[grpo_score] White Circle skipped cleanly: {e}", flush=True)
 
@@ -671,9 +703,9 @@ def score_lingo_rollouts_and_push(
                 xb[bi, : len(x)] = x
                 mb[bi, : len(x)] = True
             with torch.no_grad():
-                m_emb = matcher_rl.encode_motion(torch.from_numpy(xb).to(device), torch.from_numpy(mb).to(device))
-                m_emb = F.normalize(m_emb.float(), dim=-1)  # [K, D]
-                # Cosine sim vs true sentence AND contrastive margin vs 63 random negatives!
+                m_glob, _, _ = matcher_rl.encode_motion(torch.from_numpy(xb).to(device), torch.from_numpy(mb).to(device))
+                m_emb = F.normalize(m_glob.float(), dim=-1)  # [K, D]
+                # Cosine sim vs true sentence AND contrastive rank across all N_fl sentences!
                 sims_all = m_emb @ all_en_emb.T  # [K, N_fl]
                 pos_sim = sims_all[:, pos]  # [K]
                 # Compute percentile rank of true sentence across all N_fl sentences
@@ -726,6 +758,8 @@ def score_lingo_rollouts_and_push(
             k: {m: round(float(np.mean(v)), 4) for m, v in md.items()} for k, md in by_kind_stats.items()
         },
         "wc_live_verdicts": wc_calls,
+        "wc_flagged_total": wc_flagged_total,
+        "wc_pass_rate": round(1.0 - wc_flagged_total / max(wc_calls, 1), 4) if wc_calls else None,
         "elapsed_sec": round(time.time() - t0, 1),
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

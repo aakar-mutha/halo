@@ -1,0 +1,888 @@
+{
+  "schema": "asl_puppet.eval_two_stage.v1",
+  "flow_tag": "flow_v2",
+  "fsq_tag": "fsq_v9_clean",
+  "cfg_scale": 2.2,
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "temperature": 0.2,
+  "models": {
+    "mistralai/Ministral-3-3B-Instruct-2512-BF16": {
+      "aggregate": {
+        "h2s_pen_r1": {
+          "mean": 0.1786,
+          "std": 0.0172,
+          "per_seed": [
+            0.1942,
+            0.1871,
+            0.1546
+          ]
+        },
+        "h2s_raw_r1": {
+          "mean": 0.1797,
+          "std": 0.0169,
+          "per_seed": [
+            0.1953,
+            0.1875,
+            0.1562
+          ]
+        },
+        "h2s_dur_ratio": {
+          "mean": 1.0232,
+          "std": 0.0359,
+          "per_seed": [
+            0.9906,
+            1.0733,
+            1.0058
+          ]
+        },
+        "h2s_clean_fmt": {
+          "mean": 0.8828,
+          "std": 0.0168,
+          "per_seed": [
+            0.8984,
+            0.8594,
+            0.8906
+          ]
+        },
+        "h2s_nmm_acc": {
+          "mean": 0.3932,
+          "std": 0.0161,
+          "per_seed": [
+            0.3906,
+            0.4141,
+            0.375
+          ]
+        },
+        "h2s_gloss_f1": {
+          "mean": 0.592,
+          "std": 0.0065,
+          "per_seed": [
+            0.6012,
+            0.5865,
+            0.5883
+          ]
+        },
+        "oa_pen_r1": {
+          "mean": 0.2341,
+          "std": 0.019,
+          "per_seed": [
+            0.2107,
+            0.2344,
+            0.2573
+          ]
+        },
+        "oa_raw_r1": {
+          "mean": 0.2344,
+          "std": 0.0191,
+          "per_seed": [
+            0.2109,
+            0.2344,
+            0.2578
+          ]
+        },
+        "oa_dur_ratio": {
+          "mean": 1.1035,
+          "std": 0.0097,
+          "per_seed": [
+            1.1119,
+            1.1088,
+            1.0899
+          ]
+        },
+        "oa_clean_fmt": {
+          "mean": 0.9141,
+          "std": 0.0255,
+          "per_seed": [
+            0.9141,
+            0.9453,
+            0.8828
+          ]
+        },
+        "oa_nmm_acc": {
+          "mean": 0.4063,
+          "std": 0.0169,
+          "per_seed": [
+            0.3828,
+            0.4141,
+            0.4219
+          ]
+        },
+        "oa_gloss_f1": {
+          "mean": 0.6081,
+          "std": 0.0057,
+          "per_seed": [
+            0.6149,
+            0.6084,
+            0.601
+          ]
+        },
+        "iso_top1_200w": {
+          "mean": 0.59,
+          "std": 0.0163,
+          "per_seed": [
+            0.61,
+            0.57,
+            0.59
+          ]
+        },
+        "iso_top5_200w": {
+          "mean": 0.7783,
+          "std": 0.0103,
+          "per_seed": [
+            0.79,
+            0.765,
+            0.78
+          ]
+        },
+        "iso_top1_2731w": {
+          "mean": 0.355,
+          "std": 0.0187,
+          "per_seed": [
+            0.38,
+            0.335,
+            0.35
+          ]
+        },
+        "general_mcq_acc": {
+          "mean": 0.95,
+          "std": 0.0,
+          "per_seed": [
+            0.95,
+            0.95,
+            0.95
+          ]
+        }
+      },
+      "per_seed": [
+        {
+          "seed": 42,
+          "h2s_pen_r1": 0.1942,
+          "h2s_raw_r1": 0.1953,
+          "h2s_dur_ratio": 0.9906,
+          "h2s_clean_fmt": 0.8984,
+          "h2s_nmm_acc": 0.3906,
+          "h2s_gloss_f1": 0.6012,
+          "h2s_anatomy": {
+            "pred_len": 68.0,
+            "real_len": 77.4,
+            "len_ratio": 0.878,
+            "pred_vel": 0.0426,
+            "real_vel": 0.048,
+            "vel_ratio": 0.887,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1667,
+            "p99_palm": 0.3503,
+            "max_palm": 0.4011,
+            "p99_forearm": 0.8411,
+            "max_forearm": 0.9704
+          },
+          "oa_pen_r1": 0.2107,
+          "oa_raw_r1": 0.2109,
+          "oa_dur_ratio": 1.1119,
+          "oa_clean_fmt": 0.9141,
+          "oa_nmm_acc": 0.3828,
+          "oa_gloss_f1": 0.6149,
+          "oa_anatomy": {
+            "pred_len": 80.7,
+            "real_len": 81.3,
+            "len_ratio": 0.993,
+            "pred_vel": 0.05,
+            "real_vel": 0.0669,
+            "vel_ratio": 0.747,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1611,
+            "p99_palm": 0.3622,
+            "max_palm": 0.4142,
+            "p99_forearm": 0.8709,
+            "max_forearm": 1.5936
+          },
+          "iso_top1_200w": 0.61,
+          "iso_top5_200w": 0.79,
+          "iso_top1_2731w": 0.38,
+          "general_mcq_acc": 0.95
+        },
+        {
+          "seed": 43,
+          "h2s_pen_r1": 0.1871,
+          "h2s_raw_r1": 0.1875,
+          "h2s_dur_ratio": 1.0733,
+          "h2s_clean_fmt": 0.8594,
+          "h2s_nmm_acc": 0.4141,
+          "h2s_gloss_f1": 0.5865,
+          "h2s_anatomy": {
+            "pred_len": 73.1,
+            "real_len": 77.4,
+            "len_ratio": 0.943,
+            "pred_vel": 0.0382,
+            "real_vel": 0.048,
+            "vel_ratio": 0.796,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.17,
+            "p99_palm": 0.3682,
+            "max_palm": 0.4321,
+            "p99_forearm": 0.8965,
+            "max_forearm": 1.014
+          },
+          "oa_pen_r1": 0.2344,
+          "oa_raw_r1": 0.2344,
+          "oa_dur_ratio": 1.1088,
+          "oa_clean_fmt": 0.9453,
+          "oa_nmm_acc": 0.4141,
+          "oa_gloss_f1": 0.6084,
+          "oa_anatomy": {
+            "pred_len": 80.1,
+            "real_len": 81.3,
+            "len_ratio": 0.985,
+            "pred_vel": 0.0493,
+            "real_vel": 0.0669,
+            "vel_ratio": 0.738,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1662,
+            "p99_palm": 0.3806,
+            "max_palm": 0.4651,
+            "p99_forearm": 0.8886,
+            "max_forearm": 1.5521
+          },
+          "iso_top1_200w": 0.57,
+          "iso_top5_200w": 0.765,
+          "iso_top1_2731w": 0.335,
+          "general_mcq_acc": 0.95
+        },
+        {
+          "seed": 44,
+          "h2s_pen_r1": 0.1546,
+          "h2s_raw_r1": 0.1562,
+          "h2s_dur_ratio": 1.0058,
+          "h2s_clean_fmt": 0.8906,
+          "h2s_nmm_acc": 0.375,
+          "h2s_gloss_f1": 0.5883,
+          "h2s_anatomy": {
+            "pred_len": 70.6,
+            "real_len": 77.4,
+            "len_ratio": 0.912,
+            "pred_vel": 0.0413,
+            "real_vel": 0.048,
+            "vel_ratio": 0.86,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.166,
+            "p99_palm": 0.3457,
+            "max_palm": 0.3972,
+            "p99_forearm": 0.8775,
+            "max_forearm": 1.0558
+          },
+          "oa_pen_r1": 0.2573,
+          "oa_raw_r1": 0.2578,
+          "oa_dur_ratio": 1.0899,
+          "oa_clean_fmt": 0.8828,
+          "oa_nmm_acc": 0.4219,
+          "oa_gloss_f1": 0.601,
+          "oa_anatomy": {
+            "pred_len": 79.9,
+            "real_len": 81.3,
+            "len_ratio": 0.982,
+            "pred_vel": 0.0498,
+            "real_vel": 0.0669,
+            "vel_ratio": 0.745,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1542,
+            "p99_palm": 0.3712,
+            "max_palm": 0.4111,
+            "p99_forearm": 0.8906,
+            "max_forearm": 1.1724
+          },
+          "iso_top1_200w": 0.59,
+          "iso_top5_200w": 0.78,
+          "iso_top1_2731w": 0.35,
+          "general_mcq_acc": 0.95
+        }
+      ]
+    },
+    "iamaakar/ministral3-3b-asl-lingo-sft-v2": {
+      "aggregate": {
+        "h2s_pen_r1": {
+          "mean": 0.2656,
+          "std": 0.0278,
+          "per_seed": [
+            0.2422,
+            0.3047,
+            0.25
+          ]
+        },
+        "h2s_raw_r1": {
+          "mean": 0.2656,
+          "std": 0.0278,
+          "per_seed": [
+            0.2422,
+            0.3047,
+            0.25
+          ]
+        },
+        "h2s_dur_ratio": {
+          "mean": 1.0164,
+          "std": 0.006,
+          "per_seed": [
+            1.0238,
+            1.0162,
+            1.0092
+          ]
+        },
+        "h2s_clean_fmt": {
+          "mean": 1.0,
+          "std": 0.0,
+          "per_seed": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "h2s_nmm_acc": {
+          "mean": 0.7239,
+          "std": 0.0301,
+          "per_seed": [
+            0.7109,
+            0.6953,
+            0.7656
+          ]
+        },
+        "h2s_gloss_f1": {
+          "mean": 0.8347,
+          "std": 0.0038,
+          "per_seed": [
+            0.8341,
+            0.8304,
+            0.8397
+          ]
+        },
+        "oa_pen_r1": {
+          "mean": 0.2578,
+          "std": 0.0064,
+          "per_seed": [
+            0.2578,
+            0.25,
+            0.2656
+          ]
+        },
+        "oa_raw_r1": {
+          "mean": 0.2578,
+          "std": 0.0064,
+          "per_seed": [
+            0.2578,
+            0.25,
+            0.2656
+          ]
+        },
+        "oa_dur_ratio": {
+          "mean": 1.159,
+          "std": 0.0038,
+          "per_seed": [
+            1.1552,
+            1.1641,
+            1.1576
+          ]
+        },
+        "oa_clean_fmt": {
+          "mean": 1.0,
+          "std": 0.0,
+          "per_seed": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "oa_nmm_acc": {
+          "mean": 0.7656,
+          "std": 0.0127,
+          "per_seed": [
+            0.7812,
+            0.7656,
+            0.75
+          ]
+        },
+        "oa_gloss_f1": {
+          "mean": 0.8697,
+          "std": 0.0024,
+          "per_seed": [
+            0.8728,
+            0.8669,
+            0.8694
+          ]
+        },
+        "iso_top1_200w": {
+          "mean": 0.635,
+          "std": 0.0082,
+          "per_seed": [
+            0.635,
+            0.625,
+            0.645
+          ]
+        },
+        "iso_top5_200w": {
+          "mean": 0.8517,
+          "std": 0.0024,
+          "per_seed": [
+            0.855,
+            0.85,
+            0.85
+          ]
+        },
+        "iso_top1_2731w": {
+          "mean": 0.4,
+          "std": 0.0141,
+          "per_seed": [
+            0.41,
+            0.38,
+            0.41
+          ]
+        },
+        "general_mcq_acc": {
+          "mean": 0.9333,
+          "std": 0.0236,
+          "per_seed": [
+            0.95,
+            0.95,
+            0.9
+          ]
+        }
+      },
+      "per_seed": [
+        {
+          "seed": 42,
+          "h2s_pen_r1": 0.2422,
+          "h2s_raw_r1": 0.2422,
+          "h2s_dur_ratio": 1.0238,
+          "h2s_clean_fmt": 1.0,
+          "h2s_nmm_acc": 0.7109,
+          "h2s_gloss_f1": 0.8341,
+          "h2s_anatomy": {
+            "pred_len": 77.2,
+            "real_len": 77.4,
+            "len_ratio": 0.997,
+            "pred_vel": 0.0369,
+            "real_vel": 0.048,
+            "vel_ratio": 0.767,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.159,
+            "p99_palm": 0.3466,
+            "max_palm": 0.3823,
+            "p99_forearm": 0.8608,
+            "max_forearm": 0.9877
+          },
+          "oa_pen_r1": 0.2578,
+          "oa_raw_r1": 0.2578,
+          "oa_dur_ratio": 1.1552,
+          "oa_clean_fmt": 1.0,
+          "oa_nmm_acc": 0.7812,
+          "oa_gloss_f1": 0.8728,
+          "oa_anatomy": {
+            "pred_len": 85.0,
+            "real_len": 81.3,
+            "len_ratio": 1.046,
+            "pred_vel": 0.0494,
+            "real_vel": 0.0669,
+            "vel_ratio": 0.739,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1666,
+            "p99_palm": 0.3614,
+            "max_palm": 0.4105,
+            "p99_forearm": 0.9101,
+            "max_forearm": 1.3514
+          },
+          "iso_top1_200w": 0.635,
+          "iso_top5_200w": 0.855,
+          "iso_top1_2731w": 0.41,
+          "general_mcq_acc": 0.95
+        },
+        {
+          "seed": 43,
+          "h2s_pen_r1": 0.3047,
+          "h2s_raw_r1": 0.3047,
+          "h2s_dur_ratio": 1.0162,
+          "h2s_clean_fmt": 1.0,
+          "h2s_nmm_acc": 0.6953,
+          "h2s_gloss_f1": 0.8304,
+          "h2s_anatomy": {
+            "pred_len": 76.8,
+            "real_len": 77.4,
+            "len_ratio": 0.992,
+            "pred_vel": 0.0376,
+            "real_vel": 0.048,
+            "vel_ratio": 0.784,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1643,
+            "p99_palm": 0.3686,
+            "max_palm": 0.4324,
+            "p99_forearm": 0.8723,
+            "max_forearm": 1.2435
+          },
+          "oa_pen_r1": 0.25,
+          "oa_raw_r1": 0.25,
+          "oa_dur_ratio": 1.1641,
+          "oa_clean_fmt": 1.0,
+          "oa_nmm_acc": 0.7656,
+          "oa_gloss_f1": 0.8669,
+          "oa_anatomy": {
+            "pred_len": 85.6,
+            "real_len": 81.3,
+            "len_ratio": 1.053,
+            "pred_vel": 0.0488,
+            "real_vel": 0.0669,
+            "vel_ratio": 0.729,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.171,
+            "p99_palm": 0.3696,
+            "max_palm": 0.4099,
+            "p99_forearm": 0.9278,
+            "max_forearm": 1.3975
+          },
+          "iso_top1_200w": 0.625,
+          "iso_top5_200w": 0.85,
+          "iso_top1_2731w": 0.38,
+          "general_mcq_acc": 0.95
+        },
+        {
+          "seed": 44,
+          "h2s_pen_r1": 0.25,
+          "h2s_raw_r1": 0.25,
+          "h2s_dur_ratio": 1.0092,
+          "h2s_clean_fmt": 1.0,
+          "h2s_nmm_acc": 0.7656,
+          "h2s_gloss_f1": 0.8397,
+          "h2s_anatomy": {
+            "pred_len": 75.9,
+            "real_len": 77.4,
+            "len_ratio": 0.98,
+            "pred_vel": 0.0365,
+            "real_vel": 0.048,
+            "vel_ratio": 0.759,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1681,
+            "p99_palm": 0.3539,
+            "max_palm": 0.38,
+            "p99_forearm": 0.892,
+            "max_forearm": 1.0213
+          },
+          "oa_pen_r1": 0.2656,
+          "oa_raw_r1": 0.2656,
+          "oa_dur_ratio": 1.1576,
+          "oa_clean_fmt": 1.0,
+          "oa_nmm_acc": 0.75,
+          "oa_gloss_f1": 0.8694,
+          "oa_anatomy": {
+            "pred_len": 85.2,
+            "real_len": 81.3,
+            "len_ratio": 1.048,
+            "pred_vel": 0.0502,
+            "real_vel": 0.0669,
+            "vel_ratio": 0.75,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1526,
+            "p99_palm": 0.3619,
+            "max_palm": 0.4335,
+            "p99_forearm": 0.8799,
+            "max_forearm": 1.0573
+          },
+          "iso_top1_200w": 0.645,
+          "iso_top5_200w": 0.85,
+          "iso_top1_2731w": 0.41,
+          "general_mcq_acc": 0.9
+        }
+      ]
+    },
+    "iamaakar/ministral3-3b-asl-lingo-grpo-v2": {
+      "aggregate": {
+        "h2s_pen_r1": {
+          "mean": 0.263,
+          "std": 0.0184,
+          "per_seed": [
+            0.25,
+            0.25,
+            0.2891
+          ]
+        },
+        "h2s_raw_r1": {
+          "mean": 0.263,
+          "std": 0.0184,
+          "per_seed": [
+            0.25,
+            0.25,
+            0.2891
+          ]
+        },
+        "h2s_dur_ratio": {
+          "mean": 1.0259,
+          "std": 0.0094,
+          "per_seed": [
+            1.0383,
+            1.024,
+            1.0155
+          ]
+        },
+        "h2s_clean_fmt": {
+          "mean": 0.9948,
+          "std": 0.0037,
+          "per_seed": [
+            0.9922,
+            1.0,
+            0.9922
+          ]
+        },
+        "h2s_nmm_acc": {
+          "mean": 0.6797,
+          "std": 0.0064,
+          "per_seed": [
+            0.6797,
+            0.6875,
+            0.6719
+          ]
+        },
+        "h2s_gloss_f1": {
+          "mean": 0.842,
+          "std": 0.002,
+          "per_seed": [
+            0.8393,
+            0.8439,
+            0.8429
+          ]
+        },
+        "oa_pen_r1": {
+          "mean": 0.2834,
+          "std": 0.0161,
+          "per_seed": [
+            0.2651,
+            0.3042,
+            0.2808
+          ]
+        },
+        "oa_raw_r1": {
+          "mean": 0.2838,
+          "std": 0.0161,
+          "per_seed": [
+            0.2656,
+            0.3047,
+            0.2812
+          ]
+        },
+        "oa_dur_ratio": {
+          "mean": 1.1712,
+          "std": 0.0028,
+          "per_seed": [
+            1.1751,
+            1.1699,
+            1.1686
+          ]
+        },
+        "oa_clean_fmt": {
+          "mean": 1.0,
+          "std": 0.0,
+          "per_seed": [
+            1.0,
+            1.0,
+            1.0
+          ]
+        },
+        "oa_nmm_acc": {
+          "mean": 0.7292,
+          "std": 0.0097,
+          "per_seed": [
+            0.7422,
+            0.7266,
+            0.7188
+          ]
+        },
+        "oa_gloss_f1": {
+          "mean": 0.8643,
+          "std": 0.0031,
+          "per_seed": [
+            0.8681,
+            0.8642,
+            0.8605
+          ]
+        },
+        "iso_top1_200w": {
+          "mean": 0.6333,
+          "std": 0.0085,
+          "per_seed": [
+            0.63,
+            0.625,
+            0.645
+          ]
+        },
+        "iso_top5_200w": {
+          "mean": 0.8517,
+          "std": 0.0024,
+          "per_seed": [
+            0.855,
+            0.85,
+            0.85
+          ]
+        },
+        "iso_top1_2731w": {
+          "mean": 0.3983,
+          "std": 0.0165,
+          "per_seed": [
+            0.41,
+            0.375,
+            0.41
+          ]
+        },
+        "general_mcq_acc": {
+          "mean": 0.95,
+          "std": 0.0,
+          "per_seed": [
+            0.95,
+            0.95,
+            0.95
+          ]
+        }
+      },
+      "per_seed": [
+        {
+          "seed": 42,
+          "h2s_pen_r1": 0.25,
+          "h2s_raw_r1": 0.25,
+          "h2s_dur_ratio": 1.0383,
+          "h2s_clean_fmt": 0.9922,
+          "h2s_nmm_acc": 0.6797,
+          "h2s_gloss_f1": 0.8393,
+          "h2s_anatomy": {
+            "pred_len": 78.0,
+            "real_len": 77.4,
+            "len_ratio": 1.007,
+            "pred_vel": 0.0374,
+            "real_vel": 0.048,
+            "vel_ratio": 0.778,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1647,
+            "p99_palm": 0.3482,
+            "max_palm": 0.3838,
+            "p99_forearm": 0.8458,
+            "max_forearm": 0.9754
+          },
+          "oa_pen_r1": 0.2651,
+          "oa_raw_r1": 0.2656,
+          "oa_dur_ratio": 1.1751,
+          "oa_clean_fmt": 1.0,
+          "oa_nmm_acc": 0.7422,
+          "oa_gloss_f1": 0.8681,
+          "oa_anatomy": {
+            "pred_len": 86.4,
+            "real_len": 81.3,
+            "len_ratio": 1.062,
+            "pred_vel": 0.0495,
+            "real_vel": 0.0669,
+            "vel_ratio": 0.741,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1642,
+            "p99_palm": 0.3627,
+            "max_palm": 0.4105,
+            "p99_forearm": 0.9622,
+            "max_forearm": 1.3514
+          },
+          "iso_top1_200w": 0.63,
+          "iso_top5_200w": 0.855,
+          "iso_top1_2731w": 0.41,
+          "general_mcq_acc": 0.95
+        },
+        {
+          "seed": 43,
+          "h2s_pen_r1": 0.25,
+          "h2s_raw_r1": 0.25,
+          "h2s_dur_ratio": 1.024,
+          "h2s_clean_fmt": 1.0,
+          "h2s_nmm_acc": 0.6875,
+          "h2s_gloss_f1": 0.8439,
+          "h2s_anatomy": {
+            "pred_len": 77.2,
+            "real_len": 77.4,
+            "len_ratio": 0.998,
+            "pred_vel": 0.038,
+            "real_vel": 0.048,
+            "vel_ratio": 0.79,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1673,
+            "p99_palm": 0.3637,
+            "max_palm": 0.4251,
+            "p99_forearm": 0.8731,
+            "max_forearm": 1.2435
+          },
+          "oa_pen_r1": 0.3042,
+          "oa_raw_r1": 0.3047,
+          "oa_dur_ratio": 1.1699,
+          "oa_clean_fmt": 1.0,
+          "oa_nmm_acc": 0.7266,
+          "oa_gloss_f1": 0.8642,
+          "oa_anatomy": {
+            "pred_len": 86.2,
+            "real_len": 81.3,
+            "len_ratio": 1.06,
+            "pred_vel": 0.0513,
+            "real_vel": 0.0669,
+            "vel_ratio": 0.767,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1645,
+            "p99_palm": 0.369,
+            "max_palm": 0.4175,
+            "p99_forearm": 0.8873,
+            "max_forearm": 1.3306
+          },
+          "iso_top1_200w": 0.625,
+          "iso_top5_200w": 0.85,
+          "iso_top1_2731w": 0.375,
+          "general_mcq_acc": 0.95
+        },
+        {
+          "seed": 44,
+          "h2s_pen_r1": 0.2891,
+          "h2s_raw_r1": 0.2891,
+          "h2s_dur_ratio": 1.0155,
+          "h2s_clean_fmt": 0.9922,
+          "h2s_nmm_acc": 0.6719,
+          "h2s_gloss_f1": 0.8429,
+          "h2s_anatomy": {
+            "pred_len": 76.2,
+            "real_len": 77.4,
+            "len_ratio": 0.984,
+            "pred_vel": 0.0361,
+            "real_vel": 0.048,
+            "vel_ratio": 0.752,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1655,
+            "p99_palm": 0.3534,
+            "max_palm": 0.4064,
+            "p99_forearm": 0.8701,
+            "max_forearm": 0.9935
+          },
+          "oa_pen_r1": 0.2808,
+          "oa_raw_r1": 0.2812,
+          "oa_dur_ratio": 1.1686,
+          "oa_clean_fmt": 1.0,
+          "oa_nmm_acc": 0.7188,
+          "oa_gloss_f1": 0.8605,
+          "oa_anatomy": {
+            "pred_len": 86.1,
+            "real_len": 81.3,
+            "len_ratio": 1.059,
+            "pred_vel": 0.052,
+            "real_vel": 0.0669,
+            "vel_ratio": 0.778,
+            "max_wrist_gap": 0.0,
+            "max_finger_seg": 0.1643,
+            "p99_palm": 0.3761,
+            "max_palm": 0.44,
+            "p99_forearm": 0.8831,
+            "max_forearm": 1.6283
+          },
+          "iso_top1_200w": 0.645,
+          "iso_top5_200w": 0.85,
+          "iso_top1_2731w": 0.41,
+          "general_mcq_acc": 0.95
+        }
+      ]
+    }
+  },
+  "elapsed_sec": 320.6
+}

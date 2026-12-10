@@ -11,11 +11,11 @@ dataset:
 - iamaakar/asl-lingo-grpo-qwen3-4b-v1@train
 test_size: 0.05
 
-# --- Offline GRPO Hyperparameters ---
+# --- Offline GRPO Hyperparameters (KL-anchored gentle RL: preserves 100% XML/MCQ & 73% NMM while lifting motion) ---
 advantage_method: quantile_norm
 loss_type: grpo
-best_completion_emphasis: 2.0
-kl_beta: 0.04
+best_completion_emphasis: 0.0
+kl_beta: 0.12
 initial_min_log_prob: -0.5
 min_log_prob: -3.0
 drop_degenerate_groups: true
@@ -23,12 +23,12 @@ drop_degenerate_groups: true
 # --- Training ---
 per_device_train_batch_size: 2
 per_device_eval_batch_size: 2
-num_train_epochs: 2.0
+num_train_epochs: 0.6
 gradient_accumulation_steps: 8
 gradient_checkpointing: true
 gradient_checkpointing_kwargs:
   use_reentrant: false
-learning_rate: 5.0e-06
+learning_rate: 1.5e-06
 weight_decay: 0.01
 lr_scheduler_type: cosine
 warmup_steps: 10

@@ -33,6 +33,7 @@ import os
 import random
 import re
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,19 @@ DATA_REPO = "iamaakar/asl"
 
 def _exact_variant_key(gloss: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", (gloss or "").strip().upper())
+
+
+def _gloss_token_f1(pred_gloss: str, ref_gloss: str) -> float:
+    pt = [w for w in (pred_gloss or "").upper().split() if w]
+    rt = [w for w in (ref_gloss or "").upper().split() if w]
+    if not pt or not rt:
+        return 0.0
+    pc, rc = Counter(pt), Counter(rt)
+    inter = sum((pc & rc).values())
+    if inter == 0:
+        return 0.0
+    prec, rec = inter / len(pt), inter / len(rt)
+    return 2.0 * prec * rec / (prec + rec)
 
 
 def _generate_texts_hf(
@@ -164,6 +178,7 @@ def evaluate_models(
                 "glosses/openasl_nebius_glosses.jsonl",
                 "eval_splits/openasl_test_unseen/*.parquet",
                 "eval_splits/asl_citizen_val/*.parquet",
+                "eval_splits/iso_top200_glosses.json",
                 f"tokenizer/{fsq_tag}/fsq_tokenizer.pt",
                 f"flow/{flow_tag}.pt",
                 "eval/matcher_v4_eval_judge/*",
@@ -276,7 +291,12 @@ def evaluate_models(
         gk = _exact_variant_key(c.get("gloss", ""))
         if gk and gk.isalpha() and gk in judge_exact_map and 6 <= len(c["xy"]) <= 90:
             cit_by_g.setdefault(gk, []).append(c)
-    iso_glosses_200 = sorted(cit_by_g.keys(), key=lambda g: (-len(cit_by_g[g]), g))[:200]
+    top200_p = snap / "eval_splits" / "iso_top200_glosses.json"
+    if top200_p.exists():
+        cand200 = json.loads(top200_p.read_text(encoding="utf-8")).get("top200_core_glosses", [])
+        iso_glosses_200 = [g for g in cand200 if g in cit_by_g][:200]
+    else:
+        iso_glosses_200 = sorted(cit_by_g.keys(), key=lambda g: (-len(cit_by_g[g]), g))[:200]
     iso_clips_200 = [sorted(cit_by_g[g], key=lambda c: c["clip_id"])[0] for g in iso_glosses_200]
 
     # Build prompts
@@ -333,6 +353,14 @@ def evaluate_models(
                 )
             )
             h2s_clean_fmt = float(np.mean([p["clean_format"] for p in h2s_p]))
+            h2s_gloss_f1 = float(
+                np.mean(
+                    [
+                        _gloss_token_f1(p["gloss"], str(nebius_h2s_test.get(c["clip_id"], {}).get("gloss", "")))
+                        for p, c in zip(h2s_p, h2s_128, strict=True)
+                    ]
+                )
+            )
 
             # Parse & render OpenASL test_unseen
             oa_p = [parse_lingo_response(t) for t in oa_raw_o]
@@ -357,6 +385,14 @@ def evaluate_models(
                 )
             )
             oa_clean_fmt = float(np.mean([p["clean_format"] for p in oa_p]))
+            oa_gloss_f1 = float(
+                np.mean(
+                    [
+                        _gloss_token_f1(p["gloss"], str(nebius_oa.get(c["clip_id"], {}).get("gloss", "")))
+                        for p, c in zip(oa_p, oa_128, strict=True)
+                    ]
+                )
+            )
 
             # Parse & render Isolated Top-200
             iso_p = [parse_lingo_response(t) for t in iso_raw_o]
@@ -401,12 +437,14 @@ def evaluate_models(
                 "h2s_dur_ratio": float(h2s_m["mean_duration_ratio"]),
                 "h2s_clean_fmt": round(h2s_clean_fmt, 4),
                 "h2s_nmm_acc": round(h2s_nmm_acc, 4),
+                "h2s_gloss_f1": round(h2s_gloss_f1, 4),
                 "h2s_anatomy": h2s_aud,
                 "oa_pen_r1": float(oa_m["penalized_len_matched_r1"]),
                 "oa_raw_r1": float(oa_m["raw_len_matched_r1"]),
                 "oa_dur_ratio": float(oa_m["mean_duration_ratio"]),
                 "oa_clean_fmt": round(oa_clean_fmt, 4),
                 "oa_nmm_acc": round(oa_nmm_acc, 4),
+                "oa_gloss_f1": round(oa_gloss_f1, 4),
                 "oa_anatomy": oa_aud,
                 "iso_top1_200w": round(iso_t1_200, 4),
                 "iso_top5_200w": round(iso_t5_200, 4),
@@ -443,11 +481,13 @@ def evaluate_models(
                 "h2s_dur_ratio",
                 "h2s_clean_fmt",
                 "h2s_nmm_acc",
+                "h2s_gloss_f1",
                 "oa_pen_r1",
                 "oa_raw_r1",
                 "oa_dur_ratio",
                 "oa_clean_fmt",
                 "oa_nmm_acc",
+                "oa_gloss_f1",
                 "iso_top1_200w",
                 "iso_top5_200w",
                 "iso_top1_2731w",
