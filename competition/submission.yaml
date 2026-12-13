@@ -66,14 +66,14 @@ finetune:
     - "white-circle: asl_lingo_v3_quality (4 policies)"
   eval_command: "PYTHONPATH=. python3 -m asl_puppet.eval.eval_two_stage --models mistralai/Ministral-3-3B-Instruct-2512-BF16 iamaakar/ministral3-3b-asl-lingo-grpo-v2 --seeds 42 43 44 --out-json eval/ft_mistral_3b_repro.json"
   eval_data: "iamaakar/asl"
-  post: ""
+  post: "https://x.com/aakarmutha/status/2132069934582894670"
 
 partner:
   used: "Modal (195k MoGloss pose sanitization to 0% hand glitches, fsq_v9_clean tokenizer, 60M flow_v2 renderer, vLLM K=8 rollouts & CRN RL scoring), Nebius Token Factory (56k How2Sign + OpenASL ASL gloss/NMM annotations via Qwen3-30B-A3B-Instruct-2507), White Circle (4-policy ASL quality & safety checklist: 1,200 live Stage-2 GRPO verdicts + 720 held-out audit verdicts)"
   url: "https://huggingface.co/spaces/iamaakar/asl-puppet-halo"
   video: ""
 
-final_review: false
+final_review: true
 trajectories:
   - "https://huggingface.co/datasets/iamaakar/asl/resolve/main/trajectories/trajectories.tar.gz"
 builds_on:
@@ -95,5 +95,5 @@ artifacts:
 agents:
   - {name: "Antigravity (T3 Code)", model: "gemini-3.1-pro"}
 notes: "Zero Halo core edits (stock hopper-1.3.0). Also submitting Track 2 (ft-hf, Qwen/Qwen3-4B-Instruct-2507) on separate branch submit-hf. Offline GRPO dataset public at iamaakar/asl-lingo-grpo-ministral3-3b-v1; Stage-1 SFT checkpoint public at iamaakar/ministral3-3b-asl-lingo-sft-v2."
-limitations: "Long 8s fluent sentences with rare proper nouns lack word-to-frame forced alignment (producing fluent rhythm/duration rather than frame-locked replay of rare OOV nouns); full 2,731-way tail isolated accuracy is 5.3%-7.3% vs 63.3%-66.5% on Top-200 core signs; ASL-Citizen mixes left/right-handed signers without handedness conditioning."
+limitations: "Fluent gloss labels were generated from English text by Qwen3-30B-A3B (measuring agreement with AI-generated labels, not verified human ASL). In an informal review by the author, generated motion did not look like human signing; retrieval/recognizer scores are automatic proxies and no fluent/Deaf signer has evaluated the output. Full 2,731-way tail isolated accuracy is 5.3%-7.3% vs 63.3%-66.5% on Top-200 core signs, and ASL-Citizen mixes left-dominant (~17%) and right-dominant signers without handedness conditioning."
 extra: {model: "mistralai/Ministral-3-3B-Instruct-2512-BF16"}

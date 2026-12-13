@@ -49,7 +49,10 @@ Needs `1` GPU (`H200`), ~`5` minutes total inside `public.ecr.aws/whitecircle/ha
 
 ## Limits
 
-Long 8-second fluent sentences containing rare proper nouns lack explicit word-to-frame forced alignment, so Model 2 produces smooth signing rhythm/duration rather than frame-locked replay of rare OOV nouns. Rare tail signs across the full 2,731-class vocabulary score 5.3%–7.3% vs. 63.3%–66.5% on Top-200 core signs, and ASL-Citizen mixes left- and right-handed signers without handedness conditioning.
+- **Silver AI-generated gloss labels:** Fluent gloss/NMM targets for How2Sign and OpenASL were generated from English captions by `Qwen/Qwen3-30B-A3B-Instruct-2507` without seeing the video, so Gloss F1 measures agreement with those AI-generated labels rather than human-verified ASL transcriptions.
+- **Motion realism & human evaluation:** In an informal visual review by the author, generated motion did not look like human signing. Motion retrieval (`Matcher v4`) and isolated-sign recognizer (`Recognizer v4`) scores are automatic proxies, and no fluent or Deaf signer has evaluated the output.
+- **Long-tail signs, alignment, and handedness:** Long 8-second fluent sentences containing rare proper nouns lack explicit word-to-frame forced alignment. Rare tail signs across the full 2,731-class vocabulary score 5.3%–7.3% vs. 63.3%–66.5% on Top-200 core signs, and ASL-Citizen mixes left-dominant (~17% of training clips) and right-dominant signers without handedness conditioning.
+- **Follow-up diagnostic (`iso200_clean_rh`, isolated-only, not used in headline metrics):** Fine-tuning `flow_v2` for 6,000 steps on 200 common signs with left-dominant signers mirrored to right-handed and pasted resting hands (`conf <= 1e-3`) masked from the hand latent loss raised blind author sign-match on 20 pre-locked signs at true 15 FPS from **2/20 (10%) → 13/20 (65%)** (one-sided McNemar `p = 0.0037`; 1 sign shy of our pre-registered 14/20 bar) and 3-seed 2,731-way `ResNet eval_judge` Top-1 from `8.5% → 55.5%` (Top-5 `17.0% → 75.3%`). Headline numbers remain on frozen `flow_v2` because this isolated-only checkpoint does not cover fluent sentences.
 
 ## Acknowledgment
 
