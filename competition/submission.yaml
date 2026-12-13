@@ -66,14 +66,14 @@ finetune:
     - "white-circle: asl_lingo_v3_quality (4 policies)"
   eval_command: "PYTHONPATH=. python3 -m asl_puppet.eval.eval_two_stage --models Qwen/Qwen3-4B-Instruct-2507 iamaakar/qwen3-4b-asl-lingo-grpo-v2 --seeds 42 43 44 --out-json eval/ft_hf_qwen3_4b_repro.json"
   eval_data: "iamaakar/asl"
-  post: ""
+  post: "https://x.com/aakarmutha/status/2132069934582894670"
 
 partner:
   used: "Modal (195k MoGloss pose sanitization to 0% hand glitches, fsq_v9_clean tokenizer, 60M flow_v2 renderer, vLLM K=8 rollouts & CRN RL scoring), Nebius Token Factory (56k How2Sign + OpenASL ASL gloss/NMM annotations via Qwen3-30B-A3B-Instruct-2507), White Circle (4-policy ASL quality & safety checklist: 1,200 live Stage-2 GRPO verdicts + 720 held-out audit verdicts)"
   url: "https://huggingface.co/spaces/iamaakar/asl-puppet-halo"
   video: ""
 
-final_review: false
+final_review: true
 trajectories:
   - "https://huggingface.co/datasets/iamaakar/asl/resolve/main/trajectories/trajectories.tar.gz"
 builds_on:
@@ -95,5 +95,5 @@ artifacts:
 agents:
   - {name: "Antigravity (T3 Code)", model: "gemini-3.1-pro"}
 notes: "Zero Halo core edits (stock hopper-1.3.0). Separate Track 1 (ft-mistral, Ministral-3-3B-Instruct-2512-BF16) submitted on branch work. Offline GRPO dataset public at iamaakar/asl-lingo-grpo-qwen3-4b-v1; Stage-1 SFT checkpoint public at iamaakar/qwen3-4b-asl-lingo-sft."
-limitations: "Base Qwen3-4B-Instruct-2507 is already strong at zero-shot English-to-gloss formatting (27.81% H2S / 28.12% OA motion R@1), so end-to-end fluent retrieval stays within ~1 std of base (24.74% H2S, 27.87% OA, +2.61 pts over SFT) while ASL linguistic fidelity (+11.5/+13.6 Gloss F1, +24.2/+16.7 NMM), isolated Top-200 (+3.6/+6.0 T5), White Circle pass rate (+3.4 pts), and General MCQ (100.0%) improve strongly."
+limitations: "Fluent gloss labels were generated from English text by Qwen3-30B-A3B (measuring agreement with AI-generated labels, not verified human ASL). In an informal review by the author, generated motion did not look like human signing; retrieval/recognizer scores are automatic proxies and no fluent/Deaf signer has evaluated the output. Base Qwen3-4B-Instruct-2507 is already strong at zero-shot formatting (27.81% H2S / 28.12% OA R@1), so gains appear primarily in Gloss F1 (+11.5/+13.6), NMM (+24.2/+16.7), isolated Top-200 (+3.6/+6.0 T5), White Circle pass rate (+3.4 pts), and General MCQ (100.0%). ASL-Citizen mixes left-dominant (~17%) and right-dominant signers without handedness conditioning."
 extra: {model: "Qwen/Qwen3-4B-Instruct-2507"}

@@ -204,9 +204,17 @@
       Switch between <strong>Isolated Core Signs</strong> (exact sign-for-sign comparison) and <strong>Fluent Sentences</strong> (comparing Base LLM vs. Halo GRPO v2 vs. Real Human).
     </p>
     <div class="viewer-bar">
-      <button id="btnModeIso" class="active">Isolated Core Signs (Sign-for-Sign)</button>
+      <button id="btnModeIso" class="active">Isolated Core Signs (flow_v2)</button>
+      <button id="btnModeRh">Clean-RH Follow-up (iso200_clean_rh)</button>
       <button id="btnModeFluent">Fluent How2Sign (Base vs. Halo GRPO v2)</button>
       <select id="clipSelect"></select>
+      <span id="rhCompareWrap" style="display:none; gap:6px; align-items:center;">
+        <span style="font-size:12px;color:var(--muted);">Left panel:</span>
+        <select id="rhSourceSelect">
+          <option value="new_rh" selected>iso200_clean_rh (Clean RH Follow-up)</option>
+          <option value="flow_v2">flow_v2 (Baseline)</option>
+        </select>
+      </span>
       <span id="fluentCompareWrap" style="display:none; gap:6px; align-items:center;">
         <span style="font-size:12px;color:var(--muted);">Left panel:</span>
         <select id="leftSourceSelect">
@@ -487,10 +495,16 @@ halo launch grpo/offline asl_puppet/configs/offline_grpo_ministral3_3b_lingo.yam
     </ul>
     <h3>Limits &amp; Honest Failure Modes</h3>
     <ul>
-      <li><strong>Long Multi-Clause OOV Fluent Sentences:</strong> Model 2 (<code>flow_v2</code>) maps glosses via global + token cross-attention without explicit word-to-frame forced alignment. On core isolated signs (Top-200) it achieves <code>66.5%</code> Top-1 / <code>85.0%</code> Top-5 and visibly performs the exact sign, whereas on long 8-second sentences containing rare proper nouns (e.g. <em>"Super Street"</em>), it produces smooth, well-paced signing rhythm (<code>35.8%</code> 32-way retrieval R@1) rather than frame-locked replay of every rare lexical noun.</li>
-      <li><strong>Long-Tail Vocabulary &amp; Handedness:</strong> Full 2,731-way random-class isolated Top-1 is <code>5.3%–7.3%</code> (4×–5.5× over Pilot 1) because rare tail signs have &lt;10 training examples, and ASL-Citizen mixes left-handed and right-handed signers without handedness conditioning.</li>
+      <li><strong>Motion Realism &amp; Lack of Fluent-Signer Evaluation:</strong> In an informal visual review by the author, generated motion from Model 2 (<code>flow_v2</code>) did not look like human signing. Retrieval (<code>Matcher v4</code>) and isolated-sign recognizer (<code>Recognizer v4</code>) numbers are automatic proxies, and no fluent or Deaf signer has evaluated the output.</li>
+      <li><strong>AI-Generated Fluent Gloss Labels:</strong> Fluent gloss/NMM targets for How2Sign and OpenASL were translated from English captions by <code>Qwen/Qwen3-30B-A3B-Instruct-2507</code> without seeing the video, so Gloss F1 measures agreement with those silver labels rather than human-transcribed ASL.</li>
+      <li><strong>Long Multi-Clause OOV Fluent Sentences:</strong> Model 2 (<code>flow_v2</code>) maps glosses via global + token cross-attention without explicit word-to-frame forced alignment. On long 8-second sentences containing rare proper nouns (e.g. <em>"Super Street"</em>), it does not produce frame-locked replay of rare lexical nouns.</li>
+      <li><strong>Long-Tail Vocabulary &amp; Handedness:</strong> Full 2,731-way random-class isolated Top-1 is <code>5.3%–7.3%</code> (4×–5.5× over Pilot 1) because rare tail signs have &lt;10 training examples, and ASL-Citizen mixes left-dominant (~17% of clips) and right-dominant signers without handedness conditioning.</li>
       <li><strong>Qwen3-4B Fluent Retrieval Headroom:</strong> Because base <code>Qwen3-4B-Instruct-2507</code> is already strong at zero-shot English-to-gloss formatting (<code>99%</code> XML, <code>27.8%</code> H2S R@1), post-training gains on Qwen3-4B show most strongly in authentic ASL linguistic fidelity (<code>+11.5–13.6 pts</code> Gloss F1, <code>+16.7–24.2 pts</code> NMM accuracy, <code>+3.6 pts</code> Isolated Top-1, <code>+3.4 pts</code> White Circle pass rate, and <code>100%</code> MCQ), whereas <code>Ministral-3-3B</code> gains dramatically on both end-to-end motion retrieval (<code>+8.44 pts</code> H2S, <code>+4.93 pts</code> OpenASL) and linguistic accuracy (<code>+25 pts</code> Gloss F1, <code>+29–32 pts</code> NMM).</li>
     </ul>
+    <h3>Follow-up Diagnostic: Handedness &amp; Pasted-Hand Cleanup (<code>iso200_clean_rh</code>)</h3>
+    <p>
+      To test whether mixed signer handedness and pasted resting-hand tracking artifacts were driving single-sign errors, we ran a single 6,000-step isolated-sign follow-up fine-tuning <code>flow_v2</code> on 200 common ASL-Citizen signs with left-dominant train signers mirrored to right-handed and pasted resting hands (<code>conf &le; 1e-3</code>) masked out of the hand latent loss (<code>37.3%</code> L-hand / <code>19.5%</code> R-hand steps masked). On 20 pre-locked signs in a true-speed blind author check against unseen right-handed human clips, <code>iso200_clean_rh</code> was judged the same sign in <strong>13/20 (65%)</strong> vs. <strong>2/20 (10%)</strong> for <code>flow_v2</code> (<code>+11</code>, one-sided McNemar <code>p = 0.0037</code>; 1 sign shy of our pre-registered <code>14/20</code> bar), and raised 3-seed 2,731-way <code>ResNet eval_judge</code> Top-1 from <code>8.5%</code> to <code>55.5%</code> (Top-5 <code>17.0% &rarr; 75.3%</code>). Because this isolated-only checkpoint does not cover fluent sentences, official headline metrics remain on frozen <code>flow_v2</code>; the first 6 pre-locked signs (un-cherry-picked) are available in the <em>Clean-RH Follow-up</em> demo tab above.
+    </p>
   </section>
 
 </div>
@@ -589,14 +603,22 @@ const st = { data: null, mode: "iso", idx: 0, playing: true, normTime: 0, speed:
 
 function updateClips() {
   if (!st.data) return;
-  const list = st.mode === "iso" ? st.data.isolated : st.data.fluent;
+  const list = st.mode === "iso" ? st.data.isolated : (st.mode === "rh" ? (st.data.followup_rh || []) : st.data.fluent);
   const item = list[st.idx] || list[0];
+  if (!item) return;
   if (st.mode === "iso") {
     st.clipA = item.pred; st.clipB = item.real;
     document.getElementById("titleA").textContent = "Model 2 (flow_v2 on fsq_v9_clean)";
     document.getElementById("titleB").textContent = "Real Human Signer (Unseen ASL-Citizen Val)";
     document.getElementById("capA").innerHTML = `<strong>${item.label}</strong><div class="gloss-line">GLOSS: ${item.pred.gloss || item.label.replace("Isolated Sign: ","")}</div>`;
     document.getElementById("capB").innerHTML = `<strong>${item.label}</strong><div class="gloss-line">REAL HUMAN GROUND TRUTH</div>`;
+  } else if (st.mode === "rh") {
+    const rk = document.getElementById("rhSourceSelect").value;
+    st.clipA = item[rk]; st.clipB = item.real;
+    document.getElementById("titleA").textContent = rk === "new_rh" ? "Follow-up: iso200_clean_rh (Mirrored RH + Masked Hands)" : "Baseline: flow_v2";
+    document.getElementById("titleB").textContent = "Real Human Signer (Right-Handed, Unseen Val)";
+    document.getElementById("capA").innerHTML = `<strong>${item.label}</strong><div class="gloss-line">GLOSS: ${item.gloss} (pre-locked, non-cherry-picked)</div>`;
+    document.getElementById("capB").innerHTML = `<strong>${item.label}</strong><div class="gloss-line">REAL RIGHT-HANDED HUMAN GROUND TRUTH</div>`;
   } else {
     const lk = document.getElementById("leftSourceSelect").value;
     const rk = document.getElementById("rightSourceSelect").value;
@@ -612,7 +634,7 @@ function updateClips() {
 
 function populateSelect() {
   const sel = document.getElementById("clipSelect");
-  const list = st.mode === "iso" ? st.data.isolated : st.data.fluent;
+  const list = st.mode === "iso" ? st.data.isolated : (st.mode === "rh" ? (st.data.followup_rh || []) : st.data.fluent);
   sel.innerHTML = "";
   list.forEach((it, i) => {
     const o = document.createElement("option");
@@ -620,21 +642,21 @@ function populateSelect() {
   });
   st.idx = 0;
   document.getElementById("fluentCompareWrap").style.display = st.mode === "fluent" ? "inline-flex" : "none";
+  document.getElementById("rhCompareWrap").style.display = st.mode === "rh" ? "inline-flex" : "none";
   updateClips();
 }
 
-document.getElementById("btnModeIso").onclick = () => {
-  st.mode = "iso";
-  document.getElementById("btnModeIso").classList.add("active");
-  document.getElementById("btnModeFluent").classList.remove("active");
+function setMode(m) {
+  st.mode = m;
+  document.getElementById("btnModeIso").classList.toggle("active", m === "iso");
+  document.getElementById("btnModeRh").classList.toggle("active", m === "rh");
+  document.getElementById("btnModeFluent").classList.toggle("active", m === "fluent");
   populateSelect();
-};
-document.getElementById("btnModeFluent").onclick = () => {
-  st.mode = "fluent";
-  document.getElementById("btnModeFluent").classList.add("active");
-  document.getElementById("btnModeIso").classList.remove("active");
-  populateSelect();
-};
+}
+document.getElementById("btnModeIso").onclick = () => setMode("iso");
+document.getElementById("btnModeRh").onclick = () => setMode("rh");
+document.getElementById("btnModeFluent").onclick = () => setMode("fluent");
+document.getElementById("rhSourceSelect").onchange = updateClips;
 document.getElementById("clipSelect").onchange = e => { st.idx = Number(e.target.value); updateClips(); };
 document.getElementById("leftSourceSelect").onchange = updateClips;
 document.getElementById("rightSourceSelect").onchange = updateClips;
@@ -660,13 +682,19 @@ function tick(ts) {
   st.lastTs = ts;
   if (st.clipA) {
     const dA = st.clipA.xy.length / (st.clipA.fps || 15);
-    document.getElementById("timeA").textContent = `${(st.normTime * dA).toFixed(2)}s / ${dA.toFixed(2)}s`;
-    pA.render(st.clipA, st.normTime);
+    const dB = st.clipB ? st.clipB.xy.length / (st.clipB.fps || 15) : dA;
+    const maxD = Math.max(dA, dB, 0.5);
+    const tA = Math.min(st.normTime * maxD, dA);
+    document.getElementById("timeA").textContent = `${tA.toFixed(2)}s / ${dA.toFixed(2)}s`;
+    pA.render(st.clipA, dA > 0 ? Math.min(1.0, tA / dA) : 0);
   }
   if (st.clipB) {
+    const dA = st.clipA ? st.clipA.xy.length / (st.clipA.fps || 15) : 0.5;
     const dB = st.clipB.xy.length / (st.clipB.fps || 15);
-    document.getElementById("timeB").textContent = `${(st.normTime * dB).toFixed(2)}s / ${dB.toFixed(2)}s`;
-    pB.render(st.clipB, st.normTime);
+    const maxD = Math.max(dA, dB, 0.5);
+    const tB = Math.min(st.normTime * maxD, dB);
+    document.getElementById("timeB").textContent = `${tB.toFixed(2)}s / ${dB.toFixed(2)}s`;
+    pB.render(st.clipB, dB > 0 ? Math.min(1.0, tB / dB) : 0);
   }
   requestAnimationFrame(tick);
 }
